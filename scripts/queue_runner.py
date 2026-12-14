@@ -99,7 +99,7 @@ def cmd_endmer(df: pd.DataFrame, *, threads: int = 4, reference: str | None = No
 
 
 def cmd_figures(out_dir: str | Path | None = None, queue_path: str | Path | None = None,
-                queue_df: pd.DataFrame | None = None) -> list[str]:
+                queue_df: pd.DataFrame | None = None, strict_cohort: bool = False) -> list[str]:
     """Generate figure commands for Panels A, B, C, D, E, F, and the full composite figure.
 
     When ``queue_path`` (and its loaded ``queue_df``) is supplied, the queue
@@ -107,6 +107,12 @@ def cmd_figures(out_dir: str | Path | None = None, queue_path: str | Path | None
     cohort, Panel E end-mer CSV locations) so the figures are driven by the
     same real sample list instead of a directory scan.  All other inputs still
     resolve through paths.yaml / EGFR_CO_* environment variables.
+
+    With ``strict_cohort=True`` (CLI: ``--queue X --strict-cohort``) the same
+    manifest is additionally passed to Panels A, B, D and F (``--queue`` /
+    ``--panel-b-queue`` for the composite's Panel B), so *every* panel is
+    restricted to the queue's cohort.  Without it the command list is kept
+    exactly as before for backward compatibility.
     """
     out_base = Path(out_dir) if out_dir else REPO / "outputs"
     if queue_path and queue_df is None:
@@ -114,6 +120,7 @@ def cmd_figures(out_dir: str | Path | None = None, queue_path: str | Path | None
         # so column detection below cannot silently degrade to no-queue mode.
         queue_df = load_queue(queue_path)
     queue_arg = ""
+    strict_args = ""
     composite_args = ""
     if queue_path:
         missing = {"disease_group", "endmer_csv"} - set(queue_df.columns)
@@ -121,14 +128,20 @@ def cmd_figures(out_dir: str | Path | None = None, queue_path: str | Path | None
             raise ValueError(f"Figure queue {queue_path} missing required columns: {sorted(missing)}")
         quoted_queue = shlex.quote(str(queue_path))
         queue_arg = f" --queue {quoted_queue}"
-        composite_args = f"{queue_arg} --endmer-queue {quoted_queue}"
+        if strict_cohort:
+            strict_args = f" --queue {quoted_queue}"
+            composite_args = (
+                f"{queue_arg} --endmer-queue {quoted_queue} --panel-b-queue {quoted_queue}"
+            )
+        else:
+            composite_args = f"{queue_arg} --endmer-queue {quoted_queue}"
     return [
-        f"python {shlex.quote(str(SCRIPTS / 'panel_a_pca.py'))} --out {shlex.quote(str(out_base / 'panel_a'))}",
-        f"python {shlex.quote(str(SCRIPTS / 'panel_b_insert_size.py'))} --out-dir {shlex.quote(str(out_base / 'panel_b'))}",
+        f"python {shlex.quote(str(SCRIPTS / 'panel_a_pca.py'))}{strict_args} --out {shlex.quote(str(out_base / 'panel_a'))}",
+        f"python {shlex.quote(str(SCRIPTS / 'panel_b_insert_size.py'))}{strict_args} --out-dir {shlex.quote(str(out_base / 'panel_b'))}",
         f"python {shlex.quote(str(SCRIPTS / 'panel_c_fragment_bins.py'))}{queue_arg} --out {shlex.quote(str(out_base / 'panel_c'))}",
-        f"python {shlex.quote(str(SCRIPTS / 'panel_d_cluster_heatmap.py'))} --out-dir {shlex.quote(str(out_base / 'cluster_heatmap'))}",
+        f"python {shlex.quote(str(SCRIPTS / 'panel_d_cluster_heatmap.py'))}{strict_args} --out-dir {shlex.quote(str(out_base / 'cluster_heatmap'))}",
         f"python {shlex.quote(str(SCRIPTS / 'panel_e_mer_leading_bases.py'))}{queue_arg} --out {shlex.quote(str(out_base / 'panel_e'))}",
-        f"python {shlex.quote(str(SCRIPTS / 'panel_f_epigenomic_enrichment.py'))} --out {shlex.quote(str(out_base / 'panel_f'))}",
+        f"python {shlex.quote(str(SCRIPTS / 'panel_f_epigenomic_enrichment.py'))}{strict_args} --out {shlex.quote(str(out_base / 'panel_f'))}",
         f"python {shlex.quote(str(SCRIPTS / 'generate_main_figure.py'))}{composite_args} --out {shlex.quote(str(out_base / 'main_figure'))}",
     ]
 
@@ -141,6 +154,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--threads", type=int, default=4, help="Threads for BAM processing")
     ap.add_argument("--reference", help="Path to reference FASTA for O/E normalization")
     ap.add_argument("--out-dir", help="Output directory for generated figures")
+    ap.add_argument("--strict-cohort", action="store_true",
+                    help="with --queue: pass the same manifest to Panels A, B, D and F "
+                         "(and --panel-b-queue to the composite) so every panel is "
+                         "restricted to the queue's cohort; without it only Panels "
+                         "C/E receive the manifest (legacy behaviour)")
     ap.add_argument("--run", action="store_true", help="Execute generated commands via subprocess directly")
 
     args = ap.parse_args(argv)
@@ -160,7 +178,8 @@ def main(argv: list[str] | None = None) -> int:
         cmds.extend(cmd_endmer(df, threads=args.threads, reference=args.reference))
     if args.action in ("figures", "all"):
         try:
-            cmds.extend(cmd_figures(out_dir=args.out_dir, queue_path=args.queue, queue_df=df))
+            cmds.extend(cmd_figures(out_dir=args.out_dir, queue_path=args.queue, queue_df=df,
+                                    strict_cohort=args.strict_cohort))
         except ValueError as exc:
             print(f"[ERROR] {exc}", file=sys.stderr)
             return 2

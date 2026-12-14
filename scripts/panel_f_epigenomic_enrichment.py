@@ -51,6 +51,17 @@ FEATURE_KEYS = [
 COLORS = {"cfDNA": "#524682", "CoDNA": "#BD507D"}
 LINE_COLOR = "#A0A0A0"
 
+# The 18-test BH family is the preset grid of the 6 pipeline features x the 3
+# manuscript length layers (the fragmentomics LENGTH_BINS naming); a cell whose
+# feature or layer is absent from the input table is recorded as NaN, never
+# imputed and never fatal.
+FAMILY_FEATURES = (
+    "ccre_all", "cpg_all", "cpg_high_gc70",
+    "promoter_500bp_cpg", "promoter_500bp_non_cpg", "dnase_footprint",
+)
+FAMILY_LENGTH_BINS = ("short_90_150", "mono_151_220", "long_221_500")
+P_COLUMNS = ("p_raw", "bh_q_within_table", "bh_q_18_family")
+
 SUMMARY_REQUIRED = ["pair_id", "extraction", "disease", "length_bin",
                     "gc_definition", "local_gc_control", "feature", "or"]
 DELTA_REQUIRED = ["pair_id", "disease", "length_bin", "gc_definition",
@@ -131,6 +142,44 @@ def _align_summary_layer(layer: pd.DataFrame, feature: str, what: str) -> pd.Dat
     return wide
 
 
+def _apply_pair_filters(
+    df: pd.DataFrame,
+    queue_tsv: str | Path | None,
+    exclude_pairs: str,
+    notes: list[str],
+) -> pd.DataFrame:
+    """Restrict the OR table to manifest pairs / drop excluded pairs (whole)."""
+    pair = df["pair_id"].astype(str).str.strip()
+    queue_pairs, excluded = f4d.resolve_cohort_pair_filter(queue_tsv, exclude_pairs)
+    if queue_pairs is not None:
+        before = len(df)
+        df = df[pair.isin(queue_pairs)].copy()
+        notes.append(
+            f"queue filter: kept {len(df)}/{before} rows of {len(queue_pairs)} manifest pair(s)"
+        )
+    if excluded:
+        pair = df["pair_id"].astype(str).str.strip()
+        before = len(df)
+        df = df[~pair.isin(excluded)].copy()
+        notes.append(f"exclude-pairs {sorted(excluded)}: kept {len(df)}/{before} rows")
+    return df
+
+
+def _drop_nonpositive_and_log(wide: pd.DataFrame, feat: str, what: str,
+                              verbose: bool) -> pd.DataFrame:
+    """Drop non-positive-OR pairs whole and return the ln(OR) frame."""
+    bad = ~(wide["cfDNA"] > 0) | ~(wide["CoDNA"] > 0)
+    if bad.any():
+        names = wide.index[bad].astype(str).tolist()
+        if verbose:
+            print(
+                f"[panel F] feature {feat}: excluding {int(bad.sum())} pair(s) with "
+                f"non-positive OR (ln undefined): {names[:5]}", file=sys.stderr,
+            )
+        wide = wide[~bad]
+    return np.log(wide[["cfDNA", "CoDNA"]].astype(float))
+
+
 def compute_panel_f(
     input_path: Path,
     source: str = "summary",
@@ -140,12 +189,16 @@ def compute_panel_f(
     local_gc_control: str = "flank_500bp",
     disease: str = "Cancer",
     min_pairs: int = 3,
+    queue_tsv: str | Path | None = None,
+    exclude_pairs: str = "",
 ) -> dict:
     feats = features or [k for k, _ in FEATURE_KEYS]
     what = "Panel F"
+    notes: list[str] = []
 
     if source == "summary":
         df = f4d.read_tsv(input_path / "matched_or_summary.tsv", SUMMARY_REQUIRED, what)
+        df = _apply_pair_filters(df, queue_tsv, exclude_pairs, notes)
         layer = _filter_layers(df, length_bin, gc_definition, local_gc_control,
                                disease, what)
         layer = layer.copy()
@@ -166,17 +219,35 @@ def compute_panel_f(
                 )
                 wide = wide[~bad]
             per_feature[feat] = np.log(wide[["cfDNA", "CoDNA"]].astype(float))
-        notes = [f"source: matched_or_summary.tsv layer length_bin={length_bin}, "
-                 f"gc_definition={gc_definition}, local_gc_control={local_gc_control}, "
-                 f"disease={disease}"]
+        notes.insert(0, f"source: matched_or_summary.tsv layer length_bin={length_bin}, "
+                    f"gc_definition={gc_definition}, local_gc_control={local_gc_control}, "
+                    f"disease={disease}")
         if excluded:
             notes.append(f"excluded non-positive-OR pairs: {excluded[:10]}")
+        family_bins = tuple(dict.fromkeys(FAMILY_LENGTH_BINS + (length_bin,)))
+
+        def family_layer(bin_label: str) -> pd.DataFrame:
+            sub = _filter_layers(df, bin_label, gc_definition, local_gc_control,
+                                 disease, what).copy()
+            sub["extraction"] = sub["extraction"].map(f4d.normalize_arm)
+            return _check_finite_or(sub, ["or"], what)
+
+        def family_p(bin_label: str, feat: str) -> float:
+            wide = _align_summary_layer(family_layer(bin_label), feat, what)
+            frame = _drop_nonpositive_and_log(wide, feat, what, verbose=False)
+            return float(f4d.paired_wilcoxon(
+                frame["CoDNA"].to_numpy(dtype=float),
+                frame["cfDNA"].to_numpy(dtype=float),
+                what=f"Panel F family feature '{feat}' @ {bin_label}",
+                min_n=min_pairs,
+            )["p"])
     elif source == "paired-delta":
         f4d.require_file(input_path / "matched_or_paired_delta.tsv", what)
         df = pd.read_csv(input_path / "matched_or_paired_delta.tsv", sep="\t")
         missing = [c for c in DELTA_REQUIRED if c not in df.columns]
         if missing:
             raise f4d.InputError(f"{what}: paired-delta table missing columns {missing}")
+        df = _apply_pair_filters(df, queue_tsv, exclude_pairs, notes)
         layer = _filter_layers(df, length_bin, gc_definition, local_gc_control,
                                disease, what)
         layer = _check_finite_or(layer, ["single_or", "co_or"], what)
@@ -206,11 +277,39 @@ def compute_panel_f(
                  "CoDNA": np.log(sub["co_or"].astype(float)).to_numpy()},
                 index=sub["pair_id"].astype(str),
             )
-        notes = [f"source: matched_or_paired_delta.tsv layer length_bin={length_bin}, "
-                 f"gc_definition={gc_definition}, local_gc_control={local_gc_control}, "
-                 f"disease={disease}"]
+        notes.insert(0, f"source: matched_or_paired_delta.tsv layer length_bin={length_bin}, "
+                    f"gc_definition={gc_definition}, local_gc_control={local_gc_control}, "
+                    f"disease={disease}")
         if excluded:
             notes.append(f"excluded non-positive-OR pairs: {excluded[:10]}")
+        family_bins = tuple(dict.fromkeys(FAMILY_LENGTH_BINS + (length_bin,)))
+
+        def family_layer(bin_label: str) -> pd.DataFrame:
+            sub = _filter_layers(df, bin_label, gc_definition, local_gc_control,
+                                 disease, what)
+            return _check_finite_or(sub, ["single_or", "co_or"], what)
+
+        def family_p(bin_label: str, feat: str) -> float:
+            sub = family_layer(bin_label)
+            sub = sub[sub["feature"] == feat]
+            if sub.empty or sub["pair_id"].duplicated().any():
+                raise f4d.InputError(
+                    f"{what}: family feature '{feat}' @ {bin_label} has no unique rows"
+                )
+            frame = pd.DataFrame(
+                {"cfDNA": np.log(sub["single_or"].astype(float)).to_numpy(),
+                 "CoDNA": np.log(sub["co_or"].astype(float)).to_numpy()},
+                index=sub["pair_id"].astype(str),
+            )
+            pos = frame[(frame["cfDNA"] > 0) & (frame["CoDNA"] > 0)]
+            if len(pos) < len(frame):
+                frame = pos
+            return float(f4d.paired_wilcoxon(
+                frame["CoDNA"].to_numpy(dtype=float),
+                frame["cfDNA"].to_numpy(dtype=float),
+                what=f"Panel F family feature '{feat}' @ {bin_label}",
+                min_n=min_pairs,
+            )["p"])
     else:
         raise f4d.InputError(f"{what}: unknown --source '{source}'")
 
@@ -233,6 +332,47 @@ def compute_panel_f(
     stats = pd.DataFrame(stats_rows)
     stats["bh_q_within_table"] = f4d.bh_adjust(stats["p_raw"].tolist())
     notes.append("BH family = all feature tests in panel_f_stats.tsv")
+    p_by_feature = dict(zip(stats["feature"], stats["p_raw"]))
+
+    # Cross-layer family: the preset 6 features x the 3 manuscript length
+    # layers, one unified BH.  The selected layer reuses the p_raw computed
+    # above for the displayed features; every other cell is recomputed under
+    # the same stratification, and cells whose feature or layer is absent (or
+    # degenerate) are recorded as NaN — never imputed, never fatal for the
+    # panel.  Non-displayed preset features (cpg_all, cpg_high_gc70 on real
+    # data) still contribute their p to the family even though they have no
+    # stats row.
+    family_feats = tuple(dict.fromkeys(FAMILY_FEATURES + tuple(feats)))
+    family_pvals: dict[tuple[str, str], float] = {
+        (feat, length_bin): float(p_by_feature[feat]) for feat in feats
+    }
+    for bin_label in family_bins:
+        for feat in family_feats:
+            if (feat, bin_label) in family_pvals:
+                continue
+            try:
+                family_pvals[(feat, bin_label)] = family_p(bin_label, feat)
+            except f4d.InputError:
+                family_pvals[(feat, bin_label)] = float("nan")
+    n_missing = sum(1 for v in family_pvals.values() if not np.isfinite(v))
+    if n_missing:
+        notes.append(
+            f"family: {n_missing} (feature, layer) test(s) recorded as NaN "
+            "(feature/layer absent or degenerate under the selected stratification)"
+        )
+    finite_keys = [k for k, v in family_pvals.items() if np.isfinite(v)]
+    q_map: dict[tuple[str, str], float] = {}
+    if finite_keys:
+        qs = f4d.bh_adjust([family_pvals[k] for k in finite_keys])
+        q_map = dict(zip(finite_keys, [float(q) for q in qs]))
+    stats["bh_q_18_family"] = [
+        q_map.get((f, length_bin), float("nan")) for f in stats["feature"]
+    ]
+    notes.append(
+        f"BH family (bh_q_18_family) = {len(family_feats)} feature(s) x "
+        f"{len(family_bins)} length layer(s) = "
+        f"{len(family_feats) * len(family_bins)} tests"
+    )
     return {"per_feature": per_feature, "stats": stats, "notes": notes}
 
 
@@ -272,7 +412,8 @@ def draw_panel_f(axes, data: dict) -> None:
         ax.set_xticklabels(["cfDNA", "CoDNA"], fontsize=11)
         ax.grid(axis="y", alpha=0.2, linewidth=0.6)
 
-        p_text = f4d.format_p(float(stats.loc[feat_key, "p_raw"]))
+        p_col = data.get("p_col", "p_raw")
+        p_text = f4d.format_p(float(stats.loc[feat_key, p_col]))
         y_max = max(float(np.max(cf_vals)), float(np.max(co_vals)))
         y_min = min(float(np.min(cf_vals)), float(np.min(co_vals)))
         span = max(y_max - y_min, 1e-9)
@@ -298,6 +439,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--features", default=",".join(k for k, _ in FEATURE_KEYS),
                     help="comma-separated feature keys to plot")
     ap.add_argument("--min-pairs", type=int, default=3)
+    ap.add_argument("--queue", type=Path, default=None,
+                    help="sample queue TSV (queue.template.tsv layout); restrict "
+                         "the tests to the pairs it lists")
+    ap.add_argument("--exclude-pairs", default="",
+                    help="comma-separated pair ids to drop whole pairs")
+    ap.add_argument("--p-col", choices=list(P_COLUMNS), default="p_raw",
+                    help="p/q column drawn above each feature box (default p_raw)")
     ap.add_argument("--out", type=Path, default=Path("outputs/panel_f"))
     ap.add_argument("--overwrite", action="store_true")
     ap.add_argument("--dpi", type=int, default=300)
@@ -310,7 +458,9 @@ def main(argv: list[str] | None = None) -> int:
             length_bin=args.length_bin, gc_definition=args.gc_definition,
             local_gc_control=args.local_gc_control, disease=args.disease,
             min_pairs=args.min_pairs,
+            queue_tsv=args.queue, exclude_pairs=args.exclude_pairs,
         )
+        data["p_col"] = args.p_col
         f4d.guard_output_dir(args.out, args.overwrite)
     except f4d.InputError as exc:
         print(f"[ERROR] Panel F: {exc}", file=sys.stderr)

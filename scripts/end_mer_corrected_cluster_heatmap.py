@@ -26,6 +26,7 @@ import matplotlib.pyplot as plt
 import matplotlib.patches as mpatches
 import pandas as pd
 import re
+from scipy.cluster.hierarchy import leaves_list, linkage
 
 DISEASE_ORDER = ["Healthy", "Post-op", "Cancer"]
 EXTRACTION_ORDER = ["Co-extraction", "Single"]
@@ -150,7 +151,7 @@ def load_inputs(value_matrix_path: Path, pairs_path: Path, diff_path: Path | Non
     f4d.require_file(value_matrix_path, "Panel D value matrix")
     f4d.require_file(pairs_path, "Panel D correct-pairs table")
     matrix = pd.read_csv(value_matrix_path, sep="\t", index_col=0)
-    pairs = pd.read_csv(pairs_path, sep="\t")
+    pairs = pd.read_csv(pairs_path, sep="\t", dtype=str)
     diff: pd.DataFrame | None = None
     if diff_path is not None:
         # An explicitly passed diff table must exist and carry the expected
@@ -183,12 +184,23 @@ def order_samples_by_method_disease(
     matrix: pd.DataFrame,
     metadata: pd.DataFrame,
     exclude_samples: set[str] | None = None,
+    arm_order: str = "co-first",
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Order samples by (disease, extraction); exclusions are caller-supplied only."""
+    """Order samples by (disease, extraction); exclusions are caller-supplied only.
+
+    ``arm_order`` fixes the extraction order inside every disease block:
+    ``co-first`` (default, historical layout) puts Co-extraction on the left,
+    ``cfdna-first`` puts Single/cfDNA on the left and Co-extraction on the right.
+    """
+    if arm_order not in ("co-first", "cfdna-first"):
+        raise f4d.InputError(f"unknown arm_order {arm_order!r}; expected co-first or cfdna-first")
+    extraction_order = (
+        EXTRACTION_ORDER if arm_order == "co-first" else list(reversed(EXTRACTION_ORDER))
+    )
     excluded = set(exclude_samples or set())
     ordered_samples: list[str] = []
     for disease in DISEASE_ORDER:
-        for extraction in EXTRACTION_ORDER:
+        for extraction in extraction_order:
             sub = metadata[
                 (metadata["extraction"] == extraction)
                 & (metadata["disease"] == disease)
@@ -203,7 +215,109 @@ def order_samples_by_method_disease(
     return matrix.loc[ordered_samples], metadata.loc[ordered_samples]
 
 
-def plot_clustered_heatmap(matrix: pd.DataFrame, metadata: pd.DataFrame, out_path: Path) -> None:
+def motif_zscores(selected: pd.DataFrame) -> pd.DataFrame:
+    """Z-score every motif (row) across samples (columns).
+
+    ``selected`` is samples x motifs; the returned frame is motifs x samples with
+    each motif centred/scaled over the samples it is displayed with.
+    """
+    row_data = selected.T.astype(float)
+    return row_data.sub(row_data.mean(axis=1), axis=0).div(row_data.std(axis=1).replace(0, 1), axis=0)
+
+
+ARM_ORDERS = ("co-first", "cfdna-first")
+NORM_SCOPES = ("all", "filtered")
+SEPARATOR_FILL = "#FFFFFF"
+
+
+def column_boundaries(metadata: pd.DataFrame, arm_order: str = "co-first") -> list[int]:
+    """Sample positions *after which* a blank separator column is inserted.
+
+    ``co-first`` (historical layout) separates disease blocks only.
+    ``cfdna-first`` separates every (disease, extraction) block, so in a
+    single-disease view Single/cfDNA sits on the left and Co-extraction/CoDNA
+    on the right with one blank column between the two arms.
+    """
+    if arm_order not in ARM_ORDERS:
+        raise f4d.InputError(f"unknown arm_order {arm_order!r}; expected one of {ARM_ORDERS}")
+    if arm_order == "cfdna-first":
+        keys = (
+            metadata["disease"].astype(str) + "|" + metadata["extraction"].astype(str)
+        ).tolist()
+    else:
+        keys = metadata["disease"].astype(str).tolist()
+    return [d for d in range(1, len(keys)) if keys[d] != keys[d - 1]]
+
+
+def insert_separators(
+    frame: pd.DataFrame,
+    boundaries: list[int],
+    *,
+    axis: int,
+    fill,
+) -> pd.DataFrame:
+    """Insert one blank row (``axis=0``) or column (``axis=1``) per boundary.
+
+    The sample axis must already be in display order; boundaries are positions
+    along that axis as returned by :func:`column_boundaries`.
+    """
+    if axis not in (0, 1):
+        raise ValueError("axis must be 0 or 1")
+    length = frame.shape[axis]
+    parts: list[pd.DataFrame] = []
+    start = 0
+    edges = list(boundaries) + [length]
+    for idx, end in enumerate(edges):
+        block = frame.iloc[:, start:end] if axis == 1 else frame.iloc[start:end, :]
+        parts.append(block)
+        if idx < len(boundaries):
+            name = f"__separator_{idx + 1}__"
+            if axis == 1:
+                parts.append(
+                    pd.DataFrame(
+                        np.full((frame.shape[0], 1), fill), index=frame.index, columns=[name]
+                    )
+                )
+            else:
+                parts.append(
+                    pd.DataFrame(
+                        np.full((1, frame.shape[1]), fill), index=[name], columns=frame.columns
+                    )
+                )
+        start = end
+    return pd.concat(parts, axis=axis, join="inner")
+
+
+def sample_annotation_colors(metadata: pd.DataFrame) -> pd.DataFrame:
+    """Per-sample colours (rows = samples) for the three annotation tracks."""
+    mapped_extraction = metadata["extraction"].map(EXTRACTION_MAP).fillna(metadata["extraction"])
+    mapped_pair_set = metadata["pair_set"].map(PAIR_SET_MAP).fillna(metadata["pair_set"])
+    return pd.DataFrame(
+        {
+            "Disease": metadata["disease"].map(DISEASE_COLORS),
+            "Type": mapped_extraction.map(EXTRACTION_COLORS),
+            "Pair set": mapped_pair_set.map(PAIR_SET_COLORS).fillna("#999999"),
+        },
+        index=metadata.index,
+    )
+
+
+def plot_clustered_heatmap(
+    matrix: pd.DataFrame,
+    metadata: pd.DataFrame,
+    out_path: Path,
+    *,
+    z: pd.DataFrame | None = None,
+    row_linkage=None,
+    arm_order: str = "co-first",
+) -> None:
+    """Draw the clustered heatmap.
+
+    ``z`` (motifs x samples) and ``row_linkage`` are supplied by
+    :func:`compute_cluster`; when ``z`` is omitted the motif Z-scores are
+    computed from the displayed samples only.  Sample columns stay in metadata
+    order; only motif rows follow the dendrogram.
+    """
     import seaborn as sns
 
     if matrix.index.has_duplicates:
@@ -215,56 +329,31 @@ def plot_clustered_heatmap(matrix: pd.DataFrame, metadata: pd.DataFrame, out_pat
     if not matrix.index.equals(metadata.index):
         raise ValueError("Matrix and metadata sample order are not aligned before plotting")
 
-    row_data = matrix.T
-    z = row_data.sub(row_data.mean(axis=1), axis=0).div(row_data.std(axis=1).replace(0, 1), axis=0)
+    if z is None:
+        z = motif_zscores(matrix)
+    if not matrix.index.equals(z.columns):
+        raise ValueError("Matrix and z-score sample order are not aligned before plotting")
+    if set(z.index) != set(matrix.columns):
+        raise ValueError("z-score rows do not match the selected motifs")
+    if row_linkage is not None:
+        # Linkage leaf indices refer to the motif order the tree was built on
+        # (matrix.columns); the dendrogram then re-applies the leaf order.
+        z = z.loc[matrix.columns.tolist()]
 
-    disease_list = metadata["disease"].astype(str).tolist()
-    boundaries = [
-        d for d in range(1, len(disease_list))
-        if disease_list[d] != disease_list[d - 1]
-    ]
-
-    # Insert one real blank column after each disease group. The inserted columns
-    # are constant zeros for clustering (no row-distance contribution) and masked
-    # to render as white gaps in the heatmap.
-    z_parts: list[pd.DataFrame] = []
-    mask_parts: list[pd.DataFrame] = []
-    color_disease: list[str] = []
-    color_type: list[str] = []
-    color_pair: list[str] = []
-    start = 0
-    for boundary_idx, end in enumerate(boundaries + [z.shape[1]]):
-        block = z.iloc[:, start:end]
-        z_parts.append(block)
-        mask_parts.append(pd.DataFrame(False, index=z.index, columns=block.columns))
-
-        block_meta = metadata.iloc[start:end]
-        mapped_extraction = block_meta["extraction"].map(EXTRACTION_MAP).fillna(block_meta["extraction"])
-        mapped_pair_set = block_meta["pair_set"].map(PAIR_SET_MAP).fillna(block_meta["pair_set"])
-        color_disease.extend(block_meta["disease"].map(DISEASE_COLORS).tolist())
-        color_type.extend(mapped_extraction.map(EXTRACTION_COLORS).tolist())
-        color_pair.extend(mapped_pair_set.map(PAIR_SET_COLORS).fillna("#999999").tolist())
-
-        if boundary_idx < len(boundaries):
-            sep_name = f"__separator_{boundary_idx + 1}__"
-            sep = pd.DataFrame({sep_name: np.zeros(z.shape[0], dtype=float)}, index=z.index)
-            z_parts.append(sep)
-            mask_parts.append(pd.DataFrame(True, index=z.index, columns=[sep_name]))
-            color_disease.append("#FFFFFF")
-            color_type.append("#FFFFFF")
-            color_pair.append("#FFFFFF")
-        start = end
-
-    z_with_gaps = pd.concat(z_parts, axis=1)
-    mask_with_gaps = pd.concat(mask_parts, axis=1)
-    col_colors = pd.DataFrame(
-        {
-            "Disease": color_disease,
-            "Type": color_type,
-            "Pair set": color_pair,
-        },
-        index=z_with_gaps.columns,
+    # One blank column after each block.  The inserted columns are constant
+    # zeros (no row-distance contribution when clustering) and masked so they
+    # render as white gaps; the colour tracks get a matching white entry, so
+    # annotation and heatmap columns stay aligned one-to-one.
+    boundaries = column_boundaries(metadata, arm_order)
+    z_with_gaps = insert_separators(z, boundaries, axis=1, fill=0.0)
+    mask_with_gaps = pd.DataFrame(False, index=z.index, columns=z.columns)
+    mask_with_gaps = insert_separators(mask_with_gaps, boundaries, axis=1, fill=True)
+    col_colors = insert_separators(
+        sample_annotation_colors(metadata), boundaries, axis=0, fill=SEPARATOR_FILL
     )
+    if not (col_colors.index.equals(z_with_gaps.columns)
+            and mask_with_gaps.columns.equals(z_with_gaps.columns)):
+        raise ValueError("heatmap / annotation columns are not aligned")
 
     cmap = plt.get_cmap("RdBu_r").copy()
     cmap.set_bad("#FFFFFF")
@@ -278,7 +367,8 @@ def plot_clustered_heatmap(matrix: pd.DataFrame, metadata: pd.DataFrame, out_pat
         vmin=-2.5,
         vmax=2.5,
         figsize=(max(18, z_with_gaps.shape[1] * 0.16), max(10, z_with_gaps.shape[0] * 0.07)),
-        row_cluster=True,
+        row_cluster=z.shape[0] > 1,
+        row_linkage=row_linkage,
         col_cluster=False,
         col_colors=col_colors,
         xticklabels=False,
@@ -301,31 +391,112 @@ def plot_clustered_heatmap(matrix: pd.DataFrame, metadata: pd.DataFrame, out_pat
     plt.close("all")
 
 
+def cohort_sample_mask(
+    metadata: pd.DataFrame,
+    disease: str = "",
+    queue_tsv: Path | str | None = None,
+) -> pd.Series:
+    """Boolean mask of samples allowed by the optional cohort filters.
+
+    ``disease`` is a comma-separated list of disease labels (empty = all) and
+    ``queue_tsv`` a sample-queue manifest whose ``pair_id`` values define the
+    cohort (queue.template.tsv layout).  Unknown disease labels are an error.
+    """
+    keep = pd.Series(True, index=metadata.index)
+    wanted = [d.strip() for d in str(disease or "").split(",") if d.strip()]
+    if wanted:
+        unknown = sorted(set(wanted) - set(DISEASE_ORDER))
+        if unknown:
+            raise f4d.InputError(
+                f"--disease carries unknown label(s) {unknown}; known: {DISEASE_ORDER}"
+            )
+        keep &= metadata["disease"].astype(str).isin(wanted)
+    if queue_tsv is not None:
+        queue_pairs, _ = f4d.resolve_cohort_pair_filter(queue_tsv)
+        keep &= metadata["pair_id"].astype(str).str.strip().isin(queue_pairs)
+    return keep
+
+
 def compute_cluster(
     value_matrix_path: Path,
     pairs_path: Path,
     diff_path: Path | None,
     top_n: int = 128,
     exclude_samples: set[str] | None = None,
+    disease: str = "",
+    queue_tsv: Path | str | None = None,
+    arm_order: str = "co-first",
+    norm_scope: str = "all",
 ) -> dict:
-    """Shared computation for the standalone panel and the composite figure."""
+    """Shared computation for the standalone panel and the composite figure.
+
+    Pipeline: paired-differential motif selection -> pair-set mean centering
+    (batch correction) -> per-motif Z-score across samples -> average/euclidean
+    hierarchical clustering of motif rows -> sample columns in metadata order.
+
+    ``norm_scope`` decides which sample columns the centering, Z-score and row
+    clustering use before the cohort subset is cut out:
+
+    * ``all`` (default) — the complete input matrix.  Motif standardisation and
+      the dendrogram are therefore identical for every disease/queue view of
+      the same matrix; only the displayed sample columns are subset.
+    * ``filtered`` — only the samples that survive the disease/queue/exclusion
+      filters (standardisation and clustering inside the subset).
+
+    Returns ``selected`` (batch-corrected values, samples x motifs, columns in
+    differential order), ``metadata`` (aligned rows), ``mers``, ``n_samples``,
+    ``z`` (motifs x samples, rows in dendrogram leaf order), ``row_order``
+    (leaf order as positions in ``mers``) and ``row_linkage``.
+    """
+    if arm_order not in ARM_ORDERS:
+        raise f4d.InputError(f"unknown arm_order {arm_order!r}; expected one of {ARM_ORDERS}")
+    if norm_scope not in NORM_SCOPES:
+        raise f4d.InputError(f"unknown norm_scope {norm_scope!r}; expected one of {NORM_SCOPES}")
     matrix, pairs, diff = load_inputs(value_matrix_path, pairs_path, diff_path)
     if matrix.isna().any().any() or not np.isfinite(matrix.to_numpy(dtype=float)).all():
         raise f4d.InputError(
             f"value matrix {value_matrix_path} contains non-finite entries"
         )
     metadata = sample_metadata(matrix, pairs)
-    corrected = batch_correct_by_pair_set(matrix, metadata)
+
+    keep = cohort_sample_mask(metadata, disease, queue_tsv)
+    excluded = {str(s).strip() for s in (exclude_samples or set()) if str(s).strip()}
+    if excluded:
+        keep &= ~metadata.index.astype(str).str.split("|").str[0].isin(excluded)
+    if not keep.any():
+        raise f4d.InputError(
+            "no samples remain after the disease/queue/exclusion filters"
+        )
+
+    if norm_scope == "all":
+        base_matrix, base_meta = matrix, metadata
+    else:
+        base_matrix, base_meta = matrix.loc[keep], metadata.loc[keep]
+    corrected = batch_correct_by_pair_set(base_matrix, base_meta)
     mers = select_differential_mers(corrected, diff, top_n)
-    selected = corrected[mers]
-    selected_ordered, metadata_ordered = order_samples_by_method_disease(
-        selected, metadata, exclude_samples=exclude_samples
+    if not mers:
+        raise f4d.InputError("no differential motifs could be selected for the heatmap")
+    z = motif_zscores(corrected[mers])
+    if not np.isfinite(z.to_numpy(dtype=float)).all():
+        raise f4d.InputError("Panel D: non-finite z-scores after standardization")
+    if z.shape[0] > 1:
+        row_linkage = linkage(z.to_numpy(dtype=float), method="average", metric="euclidean")
+        row_order = leaves_list(row_linkage)
+    else:
+        row_linkage = None
+        row_order = np.arange(z.shape[0])
+
+    selected, metadata_ordered = order_samples_by_method_disease(
+        corrected[mers].loc[keep], base_meta.loc[keep], arm_order=arm_order,
     )
     return {
-        "selected": selected_ordered,
+        "selected": selected,
         "metadata": metadata_ordered,
         "mers": mers,
-        "n_samples": int(selected_ordered.shape[0]),
+        "n_samples": int(selected.shape[0]),
+        "z": z.iloc[row_order].loc[:, selected.index],
+        "row_order": row_order,
+        "row_linkage": row_linkage,
     }
 
 
@@ -341,6 +512,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--top-n", type=int, default=128)
     parser.add_argument("--exclude-samples", default="",
                         help="comma-separated sample ids to exclude (explicit, no default list)")
+    parser.add_argument("--disease", default="",
+                        help="comma-separated disease labels to display (default: all); "
+                             "batch correction, motif Z-scores and the row dendrogram are "
+                             "still derived from the complete input matrix unless "
+                             "--norm-scope filtered is given")
+    parser.add_argument("--queue", type=Path, default=None,
+                        help="sample-queue manifest (queue.template.tsv layout); only "
+                             "pairs listed in it are displayed")
+    parser.add_argument("--arm-order", choices=list(ARM_ORDERS), default="co-first",
+                        help="extraction order inside each disease block: co-first keeps "
+                             "the historical Co-extraction | Single layout; cfdna-first "
+                             "puts Single/cfDNA on the left and Co-extraction/CoDNA on the "
+                             "right, separated by a blank column")
+    parser.add_argument("--norm-scope", choices=list(NORM_SCOPES), default="all",
+                        help="all: centre/Z-score/cluster on the complete input matrix and "
+                             "then cut out the displayed samples; filtered: use only the "
+                             "samples that survive the filters")
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args(argv)
 
@@ -354,7 +542,8 @@ def main(argv: list[str] | None = None) -> int:
         f4d.guard_output_dir(args.out_dir, args.overwrite)
         result = compute_cluster(
             args.value_matrix, args.pairs, diff_table,
-            top_n=args.top_n, exclude_samples=exclude,
+            top_n=args.top_n, exclude_samples=exclude, disease=args.disease,
+            queue_tsv=args.queue, arm_order=args.arm_order, norm_scope=args.norm_scope,
         )
     except f4d.InputError as exc:
         print(f"[ERROR] Panel D: {exc}", file=sys.stderr)
@@ -365,7 +554,11 @@ def main(argv: list[str] | None = None) -> int:
     metadata_ordered = result["metadata"]
     selected_ordered.to_csv(args.out_dir / f"latest_paired_batch_corrected_differential_mers_top{len(mers)}.tsv", sep="\t")
     metadata_ordered.to_csv(args.out_dir / "latest_paired_cluster_sample_metadata.tsv", sep="\t")
-    plot_clustered_heatmap(selected_ordered, metadata_ordered, args.out_dir / f"latest_paired_batch_corrected_clustered_heatmap_top{len(mers)}.png")
+    plot_clustered_heatmap(
+        selected_ordered, metadata_ordered,
+        args.out_dir / f"latest_paired_batch_corrected_clustered_heatmap_top{len(mers)}.png",
+        z=result["z"], row_linkage=result["row_linkage"], arm_order=args.arm_order,
+    )
     print(f"Samples: {selected_ordered.shape[0]}")
     print(f"Mers: {selected_ordered.shape[1]}")
     print(f"By disease: {metadata_ordered['disease'].value_counts().to_dict()}")

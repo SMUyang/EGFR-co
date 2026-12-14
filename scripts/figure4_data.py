@@ -323,3 +323,68 @@ def queue_to_paths(df: pd.DataFrame, col: str) -> dict[str, str]:
         raise InputError(f"sample queue has no '{col}' column")
     sub = df[df[col].notna() & (df[col].astype(str).str.strip() != "")]
     return dict(zip(sub["sample_id"].astype(str), sub[col].astype(str)))
+
+
+# ── Pair alias tables and cohort pair filters ──────────────────────────────
+
+
+def load_pair_alias_map(path: str | Path | None) -> dict[str, str]:
+    """Load an alias_id -> pair_id mapping for legacy sample names.
+
+    Accepted layouts (header-driven, fail-fast):
+      * columns ``alias_id`` + ``pair_id`` (two-column alias table)
+      * columns ``source`` + ``sample`` + ``pair_id`` + ``arm`` (audit-style
+        export; the ``sample`` column carries the alias)
+
+    A duplicate alias mapping to two different pair ids is an error — never
+    last-write-wins.  ``path=None`` returns an empty map (feature unused).
+    """
+    if path is None:
+        return {}
+    df = read_tsv(path, ["pair_id"], "pair alias table")
+    if "alias_id" in df.columns:
+        aliases = df["alias_id"].astype(str).str.strip()
+    elif {"source", "sample", "arm"}.issubset(df.columns):
+        aliases = df["sample"].astype(str).str.strip()
+    elif len(df.columns) == 2:
+        aliases = df.iloc[:, 0].astype(str).str.strip()
+    else:
+        raise InputError(
+            "pair alias table: expected columns [alias_id, pair_id] or "
+            "[source, sample, pair_id, arm]; "
+            f"found columns: {list(df.columns)}"
+        )
+    pairs = df["pair_id"].astype(str).str.strip()
+    mapping: dict[str, str] = {}
+    conflicts: list[str] = []
+    for alias, pair in zip(aliases.tolist(), pairs.tolist()):
+        if alias in mapping and mapping[alias] != pair:
+            conflicts.append(alias)
+            continue
+        mapping[alias] = pair
+    if conflicts:
+        raise InputError(
+            f"pair alias table: alias id(s) {sorted(set(conflicts))[:10]} map to "
+            "more than one pair_id"
+        )
+    return mapping
+
+
+def resolve_cohort_pair_filter(
+    queue_tsv: str | Path | None = None,
+    exclude_pairs: str = "",
+) -> tuple[set[str] | None, set[str]]:
+    """Resolve the cohort pair filter shared by the queue-aware panels.
+
+    Returns ``(queue_pairs, excluded)``:
+      * queue_pairs — set of pair ids allowed by a sample-queue manifest
+        (queue.template.tsv layout), or ``None`` when no queue was passed
+        (no queue-based restriction).
+      * excluded    — explicit pair ids parsed from a comma-separated string.
+    """
+    excluded = {s.strip() for s in str(exclude_pairs or "").split(",") if s.strip()}
+    if queue_tsv is None:
+        return None, excluded
+    q = load_queue_manifest(queue_tsv)
+    queue_pairs = set(q["pair_id"].astype(str).str.strip())
+    return queue_pairs, excluded

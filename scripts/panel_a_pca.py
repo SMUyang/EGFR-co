@@ -95,16 +95,48 @@ def _resolve_metrics(df: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
     return out, notes
 
 
+def _normalize_arms(df: pd.DataFrame) -> pd.DataFrame:
+    """Normalize extraction_method to cfDNA/CoDNA via the shared alias table.
+
+    Accepts every alias of ``f4d.normalize_arm`` (Single, single, cfDNA,
+    cfDNA only, Co-extraction, co-extraction, CoDNA, cfDNA+evDNA, ...);
+    unknown values abort with the full list.
+    """
+    values = df["extraction_method"].astype(str).str.strip()
+    mapping: dict[str, str] = {}
+    unknown: list[str] = []
+    for value in values.unique():
+        try:
+            mapping[value] = f4d.normalize_arm(value)
+        except f4d.InputError:
+            unknown.append(value)
+    if unknown:
+        raise f4d.InputError(
+            f"QC table has extraction_method values outside the cfDNA/CoDNA "
+            f"alias table: {sorted(unknown)}"
+        )
+    return df.assign(extraction_method=values.map(mapping))
+
+
 def load_qc_rows(
     input_tsv: str | Path,
     disease: str,
     *,
     apply_inclusion: bool = True,
+    queue_tsv: str | Path | None = None,
+    exclude_pairs: str = "",
+    alias_map: dict[str, str] | None = None,
 ) -> tuple[pd.DataFrame, list[str]]:
-    """Load + filter + dedup the QC long table; returns rows and a report."""
+    """Load + filter + dedup the QC long table; returns rows and a report.
+
+    ``alias_map`` (alias_id -> pair_id) remaps ``pair_key`` first; then a
+    sample-queue manifest (``queue_tsv``) restricts pairs to the manifest and
+    ``exclude_pairs`` drops whole pairs — all before pairing and PCA.
+    """
     notes: list[str] = []
     required = ["pair_key", "extraction_method", "disease_group"]
     df = f4d.read_tsv(input_tsv, required, "Panel A QC table")
+    df["pair_key"] = df["pair_key"].astype(str).str.strip()
 
     if apply_inclusion:
         incl_col = None
@@ -129,6 +161,24 @@ def load_qc_rows(
         raise f4d.InputError(
             f"Panel A QC table has zero rows for disease_group '{disease}' after filtering"
         )
+
+    if alias_map:
+        df["pair_key"] = df["pair_key"].replace(alias_map)
+        notes.append(f"pair alias remap applied to {len(alias_map)} alias id(s)")
+
+    queue_pairs, excluded = f4d.resolve_cohort_pair_filter(queue_tsv, exclude_pairs)
+    if queue_pairs is not None:
+        before = len(df)
+        df = df[df["pair_key"].isin(queue_pairs)].copy()
+        notes.append(f"queue filter: kept {len(df)}/{before} rows of {len(queue_pairs)} manifest pair(s)")
+        if df.empty:
+            raise f4d.InputError(
+                "Panel A QC table has no rows left after the sample-queue pair filter"
+            )
+    if excluded:
+        before = len(df)
+        df = df[~df["pair_key"].isin(excluded)].copy()
+        notes.append(f"exclude-pairs {sorted(excluded)}: kept {len(df)}/{before} rows")
 
     # One row per (pair_key, extraction_method) via explicit batch priority.
     dup = df.duplicated(subset=["pair_key", "extraction_method"], keep=False)
@@ -156,12 +206,7 @@ def load_qc_rows(
         )
         notes.append(f"batch dedup co_raw > b2_single > first_FQ ({n_before} -> {len(df)} rows)")
 
-    unknown_arms = sorted(set(df["extraction_method"].astype(str)) - set(DISPLAY_ARM))
-    if unknown_arms:
-        raise f4d.InputError(
-            f"QC table has extraction_method values outside {{Single, Co-extraction}}: "
-            f"{unknown_arms}"
-        )
+    df = _normalize_arms(df)
     df, metric_notes = _resolve_metrics(df)
     notes.extend(metric_notes)
     return df.reset_index(drop=True), notes
@@ -173,9 +218,16 @@ def compute_panel_a(
     *,
     min_pairs: int = 5,
     apply_inclusion: bool = True,
+    queue_tsv: str | Path | None = None,
+    exclude_pairs: str = "",
+    alias_map: dict[str, str] | None = None,
 ) -> dict:
     """Compute the 8-metric standardized PCA from the real QC table."""
-    df, notes = load_qc_rows(input_tsv, disease, apply_inclusion=apply_inclusion)
+    df, notes = load_qc_rows(
+        input_tsv, disease,
+        apply_inclusion=apply_inclusion,
+        queue_tsv=queue_tsv, exclude_pairs=exclude_pairs, alias_map=alias_map,
+    )
 
     bad = df[df[QC_METRICS].isna().any(axis=1) | ~np.isfinite(df[QC_METRICS].astype(float)).all(axis=1)]
     if len(bad):
@@ -206,7 +258,8 @@ def compute_panel_a(
     scores = pca.fit_transform(Xz)
     explained = pca.explained_variance_ratio_
 
-    arm = complete["extraction_method"].map(DISPLAY_ARM).to_numpy()
+    # extraction_method is already the normalized cfDNA / CoDNA arm label
+    arm = complete["extraction_method"].to_numpy()
     scores_df = pd.DataFrame(
         {
             "pair_key": complete["pair_key"].astype(str).to_numpy(),
@@ -286,6 +339,14 @@ def main(argv: list[str] | None = None) -> int:
                     help="minimum number of complete pairs required")
     ap.add_argument("--no-inclusion-filter", action="store_true",
                     help="do not filter by included_* manifest columns (explicit opt-out)")
+    ap.add_argument("--queue", type=Path, default=None,
+                    help="sample queue TSV (queue.template.tsv layout); restrict the "
+                         "PCA to the pairs it lists")
+    ap.add_argument("--exclude-pairs", default="",
+                    help="comma-separated pair ids to drop whole pairs")
+    ap.add_argument("--pair-alias-tsv", type=Path, default=None,
+                    help="TSV mapping alias pair ids to canonical pair ids, "
+                         "applied before the queue filter and pairing")
     ap.add_argument("--out", type=Path, default=Path("outputs/panel_a"))
     ap.add_argument("--overwrite", action="store_true")
     ap.add_argument("--dpi", type=int, default=300)
@@ -295,6 +356,8 @@ def main(argv: list[str] | None = None) -> int:
         data = compute_panel_a(
             args.input, args.disease,
             min_pairs=args.min_pairs, apply_inclusion=not args.no_inclusion_filter,
+            queue_tsv=args.queue, exclude_pairs=args.exclude_pairs,
+            alias_map=f4d.load_pair_alias_map(args.pair_alias_tsv),
         )
         f4d.guard_output_dir(args.out, args.overwrite)
     except f4d.InputError as exc:

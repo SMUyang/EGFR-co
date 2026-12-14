@@ -42,5 +42,15 @@ cluster_out_dir:       # e.g., /path/to/outputs/end_mer_latest_paired_analysis
 # ── Epigenomic feature annotations (BED files for Panel F feature scoring) ──
 features_root:         # e.g., /path/to/data/features
 
+# ── Reference & interval resources (genome-wide fragmentomics workflows) ──
+reference_fasta:       # e.g., /path/to/data/ref/hg38.fa
+                       #   fragmentomics_sample_pipeline.py --reference default
+gene_bed:              # e.g., /path/to/data/features/hg38_genes.chr_only.bed
+                       #   build_fragmentomics_tss_cpg_features.py --gene-bed default
+cpg_bed:               # e.g., /path/to/data/features/cpg_islands.hg38.bed
+                       #   build_fragmentomics_tss_cpg_features.py --cpg-bed default
+frag_v2_manifest:      # e.g., /path/to/data/fragmentomics_genome_wide_v2/sample_manifest.tsv
+                       #   fragmentomics_build_manifest.py --out default
+
 # ── Output directory (defaults to repository outputs/ directory) ──
 # out_root: /path/to/custom_outputs

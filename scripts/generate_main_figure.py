@@ -63,13 +63,26 @@ def _compute_a(args):
 
 
 def _compute_b(args):
-    samples = panel_b.load_samples(args.pb_qc_dir, max_insert_size=args.max_insert_size)
+    cohort_mode = args.panel_b_queue is not None or args.panel_b_audit_tsv is not None
+    samples, notes = panel_b.load_cohort_samples(
+        args.pb_qc_dir,
+        queue_tsv=args.panel_b_queue,
+        audit_tsv=args.panel_b_audit_tsv,
+        picard_base=args.picard_base if args.panel_b_audit_tsv is not None else None,
+        disease=args.disease if cohort_mode else None,
+        max_insert_size=args.max_insert_size,
+    )
+    for note in notes:
+        print(f"[main figure] panel B: {note}")
     table = panel_b.build_task3_curve_table(
         samples, args.max_insert_size, args.min_insert_size
     )
     if table.empty:
         raise f4d.InputError("Panel B: no insert-size curve rows were generated")
-    summary = table[["sample", "sample_id", "group", "mean_insert_size"]].drop_duplicates()
+    summary_cols = ["sample", "sample_id"]
+    if "pair_id" in table.columns:
+        summary_cols.append("pair_id")
+    summary = table[summary_cols + ["group", "mean_insert_size"]].drop_duplicates()
     summary = summary[summary["group"].isin(["Single", "Co-extraction"])].copy()
     paired, _ = panel_b._prepare_paired_mean_wide(summary)
     test = f4d.paired_wilcoxon(
@@ -109,6 +122,7 @@ def _compute_d(args):
     return panel_d.compute_cluster(
         args.value_matrix, args.pairs, diff_table,
         top_n=args.top_n, exclude_samples=exclude,
+        disease=args.panel_d_disease, arm_order=args.panel_d_arm_order,
     )
 
 
@@ -209,34 +223,70 @@ def _draw_panel_c(ax, data, disease_order) -> None:
     ax.legend(handles, ["cfDNA", "CoDNA"], fontsize=9, frameon=False, loc="upper right")
 
 
-def _draw_panel_d(ax, ann_ax, data) -> None:
-    selected = data["selected"].astype(float)
-    metadata = data["metadata"]
-    z = selected.sub(selected.mean(axis=0), axis=1) / selected.std(axis=0).replace(0, 1)
-    if not np.isfinite(z.to_numpy()).all():
-        raise f4d.InputError("Panel D: non-finite z-scores after standardization")
-    link = linkage(z.to_numpy(), method="average", metric="euclidean")
-    order = leaves_list(link)
-    z = z.iloc[order]
+def _draw_panel_d(ax, ann_ax, data, arm_order: str = "co-first") -> None:
+    """Motif x sample heatmap with a two-row annotation strip above.
 
-    ax.imshow(z.to_numpy(), aspect="auto", interpolation="nearest",
-              cmap="RdBu_r", vmin=-2.5, vmax=2.5)
+    Rows are differential motifs (dendrogram order from compute_cluster),
+    columns are samples in strict metadata order with one blank separator
+    column per layout block (``cfdna-first``: between the two arms of a
+    disease).  The annotation strip carries extraction (row 0) and, for a
+    single-disease view, the cohort queue (row 1); a multi-disease view shows
+    disease in row 1 instead.  Strip columns align 1:1 with heatmap columns.
+    """
+    metadata = data["metadata"]
+    if "z" in data:  # standardized + leaf-ordered by compute_cluster
+        z = data["z"]
+        if not z.columns.equals(pd.Index(metadata.index.astype(str))):
+            raise f4d.InputError("Panel D: z-score columns and metadata order disagree")
+    else:  # legacy dict without precomputed z: same math as compute_cluster
+        row_data = data["selected"].astype(float).T
+        z = row_data.sub(row_data.mean(axis=1), axis=0).div(
+            row_data.std(axis=1).replace(0, 1), axis=0
+        )
+        if "row_linkage" in data and data["row_linkage"] is not None:
+            z = z.iloc[panel_d.leaves_list(data["row_linkage"])]
+    if not np.isfinite(z.to_numpy(dtype=float)).all():
+        raise f4d.InputError("Panel D: non-finite z-scores after standardization")
+
+    boundaries = panel_d.column_boundaries(metadata, arm_order)
+    z_plot = panel_d.insert_separators(z, boundaries, axis=1, fill=np.nan)
+    masked = np.ma.masked_invalid(z_plot.to_numpy(dtype=float))
+    cmap = plt.get_cmap("RdBu_r").copy()
+    cmap.set_bad("#FFFFFF")
+    ax.imshow(masked, aspect="auto", interpolation="nearest",
+              cmap=cmap, vmin=-2.5, vmax=2.5)
     ax.set_xticks([])
     ax.set_yticks([])
     ax.set_xlabel(f"{z.shape[1]} samples")
     ax.set_ylabel(f"{z.shape[0]} differential 4-mers")
 
-    # left annotation strip: column 0 disease color, column 1 extraction color
-    disease_rgb = np.array([mcolors.to_rgb(c) for c in
-                            metadata["disease"].map(panel_d.DISEASE_COLORS)])
-    arm_rgb = np.array([mcolors.to_rgb(c) for c in
-                        metadata["extraction"].map(panel_d.EXTRACTION_MAP)
-                        .map(panel_d.EXTRACTION_COLORS)])
-    ann = np.stack([disease_rgb, arm_rgb], axis=1)  # (n_samples, 2, 3)
-    ann_ax.imshow(ann, aspect="auto", interpolation="nearest")
-    ann_ax.set_xticks([0, 1])
-    ann_ax.set_xticklabels(["D", "E"], fontsize=7)
-    ann_ax.set_yticks([])
+    single_disease = metadata["disease"].nunique() == 1
+    track_row0 = metadata["extraction"].map(panel_d.EXTRACTION_MAP) \
+        .map(panel_d.EXTRACTION_COLORS)
+    if single_disease:
+        track_row1 = metadata["pair_set"].map(panel_d.PAIR_SET_MAP) \
+            .map(panel_d.PAIR_SET_COLORS).fillna("#999999")
+        row1_label = "Cohort"
+    else:
+        track_row1 = metadata["disease"].map(panel_d.DISEASE_COLORS)
+        row1_label = "Disease"
+    rgb0 = np.array([mcolors.to_rgb(c) for c in track_row0])
+    rgb1 = np.array([mcolors.to_rgb(c) for c in track_row1])
+    ann = np.stack([rgb0, rgb1], axis=0)  # (2, n_samples, 3)
+    ann_plot = panel_d.insert_separators(
+        pd.DataFrame(ann.transpose(1, 0, 2).reshape(len(metadata), -1),
+                     index=metadata.index),
+        boundaries, axis=0,
+        fill=1.0,  # RGB white; a string fill would break the float cast below
+    ).to_numpy(dtype=float).reshape(-1, 2, 3).transpose(1, 0, 2)
+    ann_ax.imshow(ann_plot, aspect="auto", interpolation="nearest")
+    ann_ax.set_yticks([0, 1])
+    ann_ax.set_yticklabels(["Type", row1_label], fontsize=6)
+    ann_ax.set_xticks([])
+    for spine in ann_ax.spines.values():
+        spine.set_visible(False)
+    if ann_plot.shape[1] != masked.shape[1]:
+        raise f4d.InputError("Panel D: annotation strip and heatmap columns disagree")
 
 
 def build_figure(results: dict, args) -> plt.Figure:
@@ -260,12 +310,12 @@ def build_figure(results: dict, args) -> plt.Figure:
     _draw_panel_c(ax_c, results["C"], diseases)
     ax_c.set_title("Fragment size fractions per bin", fontsize=11, fontweight="bold")
 
-    # D — end-mer heatmap (annotation strip + heatmap)
+    # D — end-mer heatmap (top annotation strip + heatmap)
     inner_d = gridspec.GridSpecFromSubplotSpec(
-        1, 2, subplot_spec=outer[1, 1], width_ratios=[0.02, 1.0], wspace=0.02)
+        2, 1, subplot_spec=outer[1, 1], height_ratios=[0.07, 1.0], hspace=0.02)
     ann_ax = fig.add_subplot(inner_d[0, 0])
-    ax_d = fig.add_subplot(inner_d[0, 1])
-    _draw_panel_d(ax_d, ann_ax, results["D"])
+    ax_d = fig.add_subplot(inner_d[1, 0])
+    _draw_panel_d(ax_d, ann_ax, results["D"], arm_order=args.panel_d_arm_order)
     ax_d.set_title(
         f"Batch-corrected 5' 4-mer clustering "
         f"({results['D']['n_samples']} samples)", fontsize=11, fontweight="bold")
@@ -304,6 +354,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     # Panel B
     ap.add_argument("--pb-qc-dir", type=Path,
                     default=Path(_pc.get("pb_qc_dir", "data/pb_qc")))
+    ap.add_argument("--panel-b-queue", type=Path, default=None,
+                    help="Panel B cohort: sample queue TSV (sample_id/pair_id/"
+                         "extraction_method, optional insert_size_txt); histograms "
+                         "default to <pb-qc-dir>/<sample_id>/insert_size.txt")
+    ap.add_argument("--panel-b-audit-tsv", type=Path, default=None,
+                    help="Panel B cohort: audit TSV (included flag + source_sample/"
+                         "pair_key/extraction_method/source_batch); histograms resolve "
+                         "under --picard-base; needs --picard-base")
     ap.add_argument("--max-insert-size", type=int, default=1000)
     ap.add_argument("--min-insert-size", type=int, default=0)
     # Panel C
@@ -324,6 +382,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--top-n", type=int, default=128)
     ap.add_argument("--exclude-samples", default="",
                     help="comma-separated pair ids to exclude from Panel D (explicit only)")
+    ap.add_argument("--panel-d-disease", default="",
+                    help="comma-separated disease labels for the Panel D heatmap columns "
+                         "(empty = all diseases; standardization and the row dendrogram "
+                         "still come from the complete matrix)")
+    ap.add_argument("--panel-d-arm-order", choices=list(panel_d.ARM_ORDERS),
+                    default="co-first",
+                    help="Panel D extraction layout: co-first keeps Co-extraction | Single; "
+                         "cfdna-first puts Single/cfDNA on the left and Co-extraction on "
+                         "the right, separated by a blank column")
     # Panel E
     ap.add_argument("--endmer-dir", type=Path, default=Path(panel_e.DEFAULT_DIR))
     ap.add_argument("--endmer-queue", type=Path, default=None)

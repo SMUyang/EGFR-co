@@ -1,0 +1,10 @@
+# Fragmentomics pipeline configuration (repository-relative defaults).
+# Copy to configs/fragmentomics.yaml and adjust for your environment.
+
+reference_fasta: "data/ref/hg38.fa"
+output_dir: "data/fragmentomics_genome_wide_v2"
+manifest: "data/fragmentomics_genome_wide_v2/sample_manifest.tsv"
+n_workers: 8
+bam_threads_per_worker: 2
+features: "ccre_all,cpg_all,cpg_high_gc70,promoter_500bp_cpg,promoter_500bp_non_cpg,dnase_footprint"
+pair_table: "outputs/end_mer_latest_paired_analysis/latest_end_mer_correct_pairs.tsv"

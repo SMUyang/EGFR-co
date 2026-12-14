@@ -1,0 +1,37 @@
+# BAM QC + 5' end 4-mer analysis (repository-relative defaults).
+# Copy to configs/bam_qc_endmer.yaml and adjust for your environment.
+
+input:
+  bam_dir: "data/bam/raw03"
+  recursive: false
+  bam_regex: '.*\.bam$'
+  # Restrict to specific batches if needed.
+  # Leave empty to analyze all BAMs matched by bam_regex.
+  sample_regex: ''
+
+output:
+  output_dir: "outputs/bam_qc_endmer"
+  pb_qc_dir_name: "pb_qc"
+  samtools_dir_name: "samtools"
+  endmer_dir_name: "end_mer"
+  manifest_name: "bam_qc_endmer_manifest.json"
+
+reference:
+  fasta: "data/ref/hg38.fa"
+  intervals: "data/features/hg38_genes.chr_only.bed"
+tools:
+  pbrun: "pbrun"
+  samtools: "samtools"
+  python: "python"
+  endmer_script: "scripts/end_mer_analysis.py"
+
+resources:
+  qc_threads: 8
+  endmer_threads: 16
+  gpu_slots_per_task: 1
+
+options:
+  mer_length: 4
+  endmer_mode: fragment
+  min_mapq: 20
+  max_insert_size: 1000

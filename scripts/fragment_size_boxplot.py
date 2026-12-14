@@ -136,6 +136,33 @@ def load_cohort_rows(audit_tsv: Path | None, queue_tsv: Path | None) -> tuple[pd
     )
 
 
+def apply_pair_filters(
+    df: pd.DataFrame,
+    alias_map: dict[str, str] | None = None,
+    exclude_pairs: str = "",
+) -> tuple[pd.DataFrame, list[str]]:
+    """Alias-remap ``pair_key`` then drop excluded pairs.
+
+    Runs before batch dedup and pair alignment, so remapped ids collapse to
+    one pair and excluded pairs disappear whole.
+    """
+    notes: list[str] = []
+    if alias_map:
+        df = df.copy()
+        df["pair_key"] = df["pair_key"].astype(str).str.strip().replace(alias_map)
+        notes.append(f"pair alias remap applied to {len(alias_map)} alias id(s)")
+    excluded = {s.strip() for s in str(exclude_pairs or "").split(",") if s.strip()}
+    if excluded:
+        before = len(df)
+        df = df[~df["pair_key"].astype(str).isin(excluded)].copy()
+        notes.append(f"exclude-pairs {sorted(excluded)}: kept {len(df)}/{before} rows")
+        if df.empty:
+            raise f4d.InputError(
+                f"Panel C: no cohort rows left after exclude-pairs {sorted(excluded)}"
+            )
+    return df.reset_index(drop=True), notes
+
+
 def dedup_cohort(df: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
     notes: list[str] = []
     dup = df.duplicated(subset=["pair_key", "extraction_method"], keep=False)
@@ -508,6 +535,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--picard-base", type=Path, default=Path(DEFAULT_PICARD_BASE))
     ap.add_argument("--include-diseases", default="Healthy,Cancer",
                     help="comma-separated disease_group values to keep (default Healthy,Cancer)")
+    ap.add_argument("--exclude-pairs", default="",
+                    help="comma-separated pair ids to drop whole pairs")
+    ap.add_argument("--pair-alias-tsv", type=Path, default=None,
+                    help="TSV mapping alias pair ids to canonical pair ids, "
+                         "applied before batch dedup and pair alignment")
     ap.add_argument("--out", type=Path, default=Path("outputs/fragment_size_boxplot"))
     ap.add_argument("--overwrite", action="store_true")
     ap.add_argument("--dpi", type=int, default=300)
@@ -518,6 +550,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         f4d.guard_output_dir(args.out, args.overwrite)
         cohort, notes = load_cohort_rows(args.audit_tsv, args.queue)
+        cohort, filter_notes = apply_pair_filters(
+            cohort,
+            alias_map=f4d.load_pair_alias_map(args.pair_alias_tsv),
+            exclude_pairs=args.exclude_pairs,
+        )
+        notes.extend(filter_notes)
         cohort, dedup_notes = dedup_cohort(cohort)
         notes.extend(dedup_notes)
         fractions_df, notes2 = compute_fragment_bins(cohort, args.picard_base, include)
