@@ -5,11 +5,17 @@ Primary input is the paired non-differential value matrix produced by
 `scripts/end_mer_latest_paired_analysis.py`. Batch effect is removed by
 mean-centering each pair-set per motif while preserving within-method and
 within-disease differences.
+
+Real-input contract: sample disease/pair-set annotations come exclusively
+from the correct-pairs table; pair ids missing from that table are an error
+(never guessed from id prefixes), and sample exclusions must be passed
+explicitly via ``--exclude-samples`` (no hardcoded exclusion list).
 """
 
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -21,11 +27,9 @@ import matplotlib.patches as mpatches
 import pandas as pd
 import re
 
-
 DISEASE_ORDER = ["Healthy", "Post-op", "Cancer"]
 EXTRACTION_ORDER = ["Co-extraction", "Single"]
 DISEASE_COLORS = {"Healthy": "#2A9D8F", "Post-op": "#E9C46A", "Cancer": "#E76F51"}
-EXCLUDED_SAMPLE_IDS = {"H1", "H2", "H3", "H4", "H5", "H6", "H7", "H8", "H9", "H10"}
 EXTRACTION_COLORS = {"cfDNA": "#524682", "CoDNA": "#BD507D"}
 PAIR_SET_COLORS = {"Retrospective cohort": "#8ECAE6", "Prospective cohort": "#264653"}
 PAIR_SET_MAP = {
@@ -44,10 +48,11 @@ EXTRACTION_MAP = {
     "CoDNA": "CoDNA",
 }
 
-import sys as _sys
-from pathlib import Path as _P
-_sys.path.insert(0, str(_P(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pathconfig as _pc
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import figure4_data as f4d
 
 DEFAULT_VALUE_MATRIX = _pc.get("value_matrix", "outputs/end_mer_latest_paired_analysis/latest_paired_ordered_value_matrix_normalized_5prime.tsv")
 DEFAULT_PAIRS = _pc.get("endmer_pairs", "outputs/end_mer_latest_paired_analysis/latest_end_mer_correct_pairs.tsv")
@@ -80,35 +85,88 @@ def select_differential_mers(matrix: pd.DataFrame, diff_table: pd.DataFrame | No
                 available = available.sort_values("neglog10p", ascending=False)
             return available["mer"].drop_duplicates().head(top_n).tolist()
     cv = matrix.std(axis=0) / (matrix.mean(axis=0).abs() + 1e-12)
+    # Variance fallback is only reachable when NO differential table was passed.
     return cv.sort_values(ascending=False).head(top_n).index.tolist()
 
 
 def disease_from_pair_id(pair_id: str) -> str | None:
-    text = str(pair_id)
-    if text.startswith("MQ"):
-        return "Post-op"
-    if text.startswith(("H", "C")) or text.replace(".0", "").isdigit():
-        return "Healthy"
-    if text.startswith(("B", "E")):
-        return "Cancer"
-    return None
+    """Deprecated guessing helper — kept only to fail loudly if called."""
+    raise f4d.InputError(
+        f"disease for pair {pair_id!r} must come from the correct-pairs table, "
+        "not from the pair-id prefix"
+    )
 
 
 def sample_metadata(value_matrix: pd.DataFrame, pairs: pd.DataFrame) -> pd.DataFrame:
+    """Annotate matrix rows from the pairs table only — no prefix guessing."""
+    for col in ("pair_set", "pair_id", "disease"):
+        if col not in pairs.columns:
+            raise f4d.InputError(f"correct-pairs table is missing column '{col}'")
+    dup = pairs["pair_id"].duplicated(keep=False)
+    conflicting = (
+        pairs.loc[dup].groupby("pair_id")[["pair_set", "disease"]].nunique()
+    )
+    if (conflicting > 1).any().any():
+        bad = conflicting[(conflicting > 1).any(axis=1)].index.tolist()[:10]
+        raise f4d.InputError(
+            f"correct-pairs table has inconsistent pair_set/disease for pair ids {bad}"
+        )
     pair_meta = pairs[["pair_set", "pair_id", "disease"]].drop_duplicates("pair_id").set_index("pair_id")
     rows = []
+    missing_meta: list[str] = []
     for sample in value_matrix.index:
         pair_id, extraction = str(sample).split("|", 1)
-        disease = pair_meta.loc[pair_id, "disease"] if pair_id in pair_meta.index else disease_from_pair_id(pair_id)
-        pair_set = pair_meta.loc[pair_id, "pair_set"] if pair_id in pair_meta.index else "unknown"
-        rows.append({"sample": sample, "pair_id": pair_id, "extraction": extraction, "disease": disease, "pair_set": pair_set})
-    return pd.DataFrame(rows).set_index("sample")
+        if pair_id not in pair_meta.index:
+            missing_meta.append(pair_id)
+            continue
+        rows.append({"sample": sample, "pair_id": pair_id, "extraction": extraction,
+                     "disease": pair_meta.loc[pair_id, "disease"],
+                     "pair_set": pair_meta.loc[pair_id, "pair_set"]})
+    if missing_meta:
+        raise f4d.InputError(
+            f"value-matrix pair ids absent from the correct-pairs table "
+            f"(disease/pair_set cannot be guessed): {sorted(set(missing_meta))[:10]}"
+        )
+    meta = pd.DataFrame(rows).set_index("sample")
+    unknown_sets = sorted(set(meta["pair_set"].astype(str)) - set(PAIR_SET_MAP))
+    if unknown_sets:
+        raise f4d.InputError(
+            f"correct-pairs table carries unknown pair_set values {unknown_sets}; "
+            f"known pair sets: {sorted(PAIR_SET_MAP)}"
+        )
+    unknown_disease = sorted(set(meta["disease"].astype(str)) - set(DISEASE_ORDER))
+    if unknown_disease:
+        raise f4d.InputError(
+            f"correct-pairs table carries unknown disease values {unknown_disease}; "
+            f"known: {DISEASE_ORDER}"
+        )
+    return meta
+
+
+DIFF_SCORE_COLUMNS = ["pvalue_ttest", "pvalue", "pvalue_wilcoxon", "neglog10p"]
 
 
 def load_inputs(value_matrix_path: Path, pairs_path: Path, diff_path: Path | None) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame | None]:
+    f4d.require_file(value_matrix_path, "Panel D value matrix")
+    f4d.require_file(pairs_path, "Panel D correct-pairs table")
     matrix = pd.read_csv(value_matrix_path, sep="\t", index_col=0)
     pairs = pd.read_csv(pairs_path, sep="\t")
-    diff = pd.read_csv(diff_path, sep="\t") if diff_path is not None and diff_path.exists() else None
+    diff: pd.DataFrame | None = None
+    if diff_path is not None:
+        # An explicitly passed diff table must exist and carry the expected
+        # columns — never silently fall back to variance ranking.
+        f4d.require_file(diff_path, "Panel D differential motif table")
+        diff = pd.read_csv(diff_path, sep="\t")
+        if "mer" not in diff.columns:
+            raise f4d.InputError(
+                f"Panel D differential table {diff_path} has no 'mer' column; "
+                f"available columns: {sorted(diff.columns)[:12]}"
+            )
+        if not any(c in diff.columns for c in DIFF_SCORE_COLUMNS):
+            raise f4d.InputError(
+                f"Panel D differential table {diff_path} has none of the recognized "
+                f"score columns {DIFF_SCORE_COLUMNS}"
+            )
     return matrix, pairs, diff
 
 
@@ -121,7 +179,13 @@ def _pair_sort_key(pair_id: str) -> tuple[str, int, str]:
     return (text, 10**9, text)
 
 
-def order_samples_by_method_disease(matrix: pd.DataFrame, metadata: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+def order_samples_by_method_disease(
+    matrix: pd.DataFrame,
+    metadata: pd.DataFrame,
+    exclude_samples: set[str] | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Order samples by (disease, extraction); exclusions are caller-supplied only."""
+    excluded = set(exclude_samples or set())
     ordered_samples: list[str] = []
     for disease in DISEASE_ORDER:
         for extraction in EXTRACTION_ORDER:
@@ -129,9 +193,13 @@ def order_samples_by_method_disease(matrix: pd.DataFrame, metadata: pd.DataFrame
                 (metadata["extraction"] == extraction)
                 & (metadata["disease"] == disease)
             ].copy()
-            mask = ~sub.index.astype(str).str.split("|").str[0].isin(EXCLUDED_SAMPLE_IDS)
-            sub = sub[mask]
+            if excluded:
+                sub = sub[~sub.index.astype(str).str.split("|").str[0].isin(excluded)]
             ordered_samples.extend(sorted(sub.index.astype(str), key=lambda sample: _pair_sort_key(str(metadata.loc[sample, "pair_id"]))))
+    if not ordered_samples:
+        raise f4d.InputError(
+            "no samples left to order (empty disease/extraction cross-classes)"
+        )
     return matrix.loc[ordered_samples], metadata.loc[ordered_samples]
 
 
@@ -233,30 +301,77 @@ def plot_clustered_heatmap(matrix: pd.DataFrame, metadata: pd.DataFrame, out_pat
     plt.close("all")
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Plot batch-corrected differential end-mer clustered heatmap")
-    parser.add_argument("--value-matrix", type=Path, default=DEFAULT_VALUE_MATRIX)
-    parser.add_argument("--pairs", type=Path, default=DEFAULT_PAIRS)
-    parser.add_argument("--diff-table", type=Path, default=DEFAULT_DIFF)
-    parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
-    parser.add_argument("--top-n", type=int, default=128)
-    args = parser.parse_args()
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-
-    matrix, pairs, diff = load_inputs(args.value_matrix, args.pairs, args.diff_table)
+def compute_cluster(
+    value_matrix_path: Path,
+    pairs_path: Path,
+    diff_path: Path | None,
+    top_n: int = 128,
+    exclude_samples: set[str] | None = None,
+) -> dict:
+    """Shared computation for the standalone panel and the composite figure."""
+    matrix, pairs, diff = load_inputs(value_matrix_path, pairs_path, diff_path)
+    if matrix.isna().any().any() or not np.isfinite(matrix.to_numpy(dtype=float)).all():
+        raise f4d.InputError(
+            f"value matrix {value_matrix_path} contains non-finite entries"
+        )
     metadata = sample_metadata(matrix, pairs)
     corrected = batch_correct_by_pair_set(matrix, metadata)
-    mers = select_differential_mers(corrected, diff, args.top_n)
+    mers = select_differential_mers(corrected, diff, top_n)
     selected = corrected[mers]
-    selected_ordered, metadata_ordered = order_samples_by_method_disease(selected, metadata)
+    selected_ordered, metadata_ordered = order_samples_by_method_disease(
+        selected, metadata, exclude_samples=exclude_samples
+    )
+    return {
+        "selected": selected_ordered,
+        "metadata": metadata_ordered,
+        "mers": mers,
+        "n_samples": int(selected_ordered.shape[0]),
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Plot batch-corrected differential end-mer clustered heatmap")
+    parser.add_argument("--value-matrix", type=Path, default=Path(DEFAULT_VALUE_MATRIX))
+    parser.add_argument("--pairs", type=Path, default=Path(DEFAULT_PAIRS))
+    parser.add_argument("--diff-table", type=Path, default=None,
+                        help="differential motif table; when omitted the configured "
+                             "default is used if it exists, otherwise motifs are ranked "
+                             "by variance (an explicitly passed path must exist)")
+    parser.add_argument("--out-dir", type=Path, default=Path(DEFAULT_OUT_DIR))
+    parser.add_argument("--top-n", type=int, default=128)
+    parser.add_argument("--exclude-samples", default="",
+                        help="comma-separated sample ids to exclude (explicit, no default list)")
+    parser.add_argument("--overwrite", action="store_true")
+    args = parser.parse_args(argv)
+
+    diff_table = args.diff_table
+    if diff_table is None:
+        default_diff = Path(DEFAULT_DIFF)
+        diff_table = default_diff if default_diff.is_file() else None
+
+    exclude = {s.strip() for s in args.exclude_samples.split(",") if s.strip()}
+    try:
+        f4d.guard_output_dir(args.out_dir, args.overwrite)
+        result = compute_cluster(
+            args.value_matrix, args.pairs, diff_table,
+            top_n=args.top_n, exclude_samples=exclude,
+        )
+    except f4d.InputError as exc:
+        print(f"[ERROR] Panel D: {exc}", file=sys.stderr)
+        return 2
+
+    mers = result["mers"]
+    selected_ordered = result["selected"]
+    metadata_ordered = result["metadata"]
     selected_ordered.to_csv(args.out_dir / f"latest_paired_batch_corrected_differential_mers_top{len(mers)}.tsv", sep="\t")
     metadata_ordered.to_csv(args.out_dir / "latest_paired_cluster_sample_metadata.tsv", sep="\t")
     plot_clustered_heatmap(selected_ordered, metadata_ordered, args.out_dir / f"latest_paired_batch_corrected_clustered_heatmap_top{len(mers)}.png")
-    print(f"Samples: {selected.shape[0]}")
-    print(f"Mers: {selected.shape[1]}")
-    print(f"By disease: {metadata['disease'].value_counts().to_dict()}")
-    print(f"By type: {metadata['extraction'].value_counts().to_dict()}")
+    print(f"Samples: {selected_ordered.shape[0]}")
+    print(f"Mers: {selected_ordered.shape[1]}")
+    print(f"By disease: {metadata_ordered['disease'].value_counts().to_dict()}")
+    print(f"By type: {metadata_ordered['extraction'].value_counts().to_dict()}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

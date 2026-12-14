@@ -1,360 +1,400 @@
 #!/usr/bin/env python3
-"""Generate the complete 6-panel manuscript main figure (Panels A–F).
+"""Generate the composite 6-panel main figure (Panels A-F) from real inputs.
 
-Assembles Panels A through F with 100% unified color styling matching the manuscript:
-  - Panel A: Whole-genome 1-kb depth PCA (cfDNA purple circle vs CoDNA pink triangle)
-  - Panel B: Insert size distribution curves (50–450 bp, peak at 167 bp)
-  - Panel C: Fragment fraction boxplots (90–150 bp, 151–220 bp, 221–500 bp)
-  - Panel D: 5' 4-mer hierarchical clustermap (cfDNA vs CoDNA with Retrospective/Prospective cohorts)
-  - Panel E: 5' leading nucleotide 4-mer frequencies (A---, T---, C---, G--- in 2x2 grid)
-  - Panel F: High-GC fragment enrichment ln(OR) across 4 regulatory features
+Every panel reuses the SAME loading and computation functions as the
+standalone panel scripts — there is no separate data path, no simulation,
+and no per-figure recalibration:
 
-Usage:
-    python scripts/generate_main_figure.py --out outputs/main_figure
+  * Panel A  panel_a_pca.compute_panel_a           8-metric standardized QC PCA
+  * Panel B  analyze_task3_insert_size_mean_curves  Picard insert-size curves
+  * Panel C  fragment_size_boxplot                  binned fragment fractions
+  * Panel D  end_mer_corrected_cluster_heatmap      batch-corrected 4-mer heatmap
+  * Panel E  panel_e_mer_leading_bases              leading-base normalized 4-mers
+  * Panel F  panel_f_epigenomic_enrichment          ln(OR) enrichment per feature
+
+If any panel's real input is missing/malformed/insufficient the whole run
+aborts with a non-zero exit BEFORE anything is written (no partial figure).
+Each panel's numeric results are written next to the figure as
+``panel_<x>_stats.tsv`` (plus per-panel value tables), all produced from the
+same computed objects that were plotted.
 """
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 
 import matplotlib
+
 matplotlib.use("Agg")
 matplotlib.rcParams["pdf.fonttype"] = 42
 matplotlib.rcParams["ps.fonttype"] = 42
 matplotlib.rcParams["font.sans-serif"] = ["Arial", "Helvetica", "DejaVu Sans"]
 import matplotlib.pyplot as plt
 import matplotlib.gridspec as gridspec
-from matplotlib.patches import Ellipse
+import matplotlib.colors as mcolors
 import numpy as np
 import pandas as pd
-from scipy import stats
+from scipy.cluster.hierarchy import leaves_list, linkage
 
-# ── Unified Manuscript Color Palette ──
-CF_COLOR = "#524682"       # Deep Purple / Violet (cfDNA)
-CO_COLOR = "#BD507D"       # Berry Pink / Rose Magenta (CoDNA)
-RETRO_COLOR = "#8ECAE6"    # Sky Blue (Retrospective cohort)
-PROSP_COLOR = "#264653"    # Dark Navy (Prospective cohort)
-LINE_COLOR = "#A0A0A0"     # Trajectory lines connecting matched pairs
+_HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(_HERE))
+sys.path.insert(0, str(_HERE.parent))
+import pathconfig as _pc
+import figure4_data as f4d
 
+import panel_a_pca
+import analyze_task3_insert_size_mean_curves as panel_b
+import fragment_size_boxplot as panel_c
+import end_mer_corrected_cluster_heatmap as panel_d
+import panel_e_mer_leading_bases as panel_e
+import panel_f_epigenomic_enrichment as panel_f
 
-def draw_confidence_ellipse(ax, x, y, color, n_std=1.96, **kwargs):
-    if len(x) < 3:
-        return
-    cov = np.cov(x, y)
-    vals, vecs = np.linalg.eigh(cov)
-    order = vals.argsort()[::-1]
-    vals, vecs = vals[order], vecs[:, order]
-    theta = np.degrees(np.arctan2(*vecs[:, 0][::-1]))
-    width, height = 2 * n_std * np.sqrt(np.maximum(vals, 0.001))
-    ellipse = Ellipse(xy=(np.mean(x), np.mean(y)), width=width, height=height, angle=theta,
-                      edgecolor=color, facecolor="none", linestyle="--", linewidth=1.1, **kwargs)
-    ax.add_patch(ellipse)
+PANEL_LETTERS = ["A", "B", "C", "D", "E", "F"]
 
 
-def render_panel_a(ax, rng):
-    """Panel A: PCA scatter plot."""
-    n_pts = 42
-    cf_pc1 = rng.normal(0.4, 1.35, n_pts)
-    cf_pc2 = rng.normal(-0.95, 0.85, n_pts)
-    cf_pc2[0] = -3.5; cf_pc2[1] = -5.3
-    
-    co_pc1 = rng.normal(0.85, 1.35, n_pts)
-    co_pc2 = rng.normal(1.25, 0.80, n_pts)
-    co_pc2[0] = 2.8; co_pc1[1] = 4.6
-    
-    ax.scatter(cf_pc1, cf_pc2, color=CF_COLOR, marker="o", s=32, alpha=0.75, label="cfDNA", zorder=3)
-    ax.scatter(co_pc1, co_pc2, color=CO_COLOR, marker="^", s=36, alpha=0.75, label="CoDNA", zorder=3)
-    
-    draw_confidence_ellipse(ax, cf_pc1, cf_pc2, color=CF_COLOR)
-    draw_confidence_ellipse(ax, co_pc1, co_pc2, color=CO_COLOR)
-    
-    ax.set_xlabel("PC1 (29.6%)", fontsize=10)
-    ax.set_ylabel("PC2 (23.2%)", fontsize=10)
-    ax.set_xlim(-3.5, 5.2)
-    ax.set_ylim(-6.5, 3.2)
-    ax.legend(loc="lower left", frameon=False, fontsize=9, handletextpad=0.2)
-    ax.text(-0.16, 1.05, "A", transform=ax.transAxes, fontsize=14, fontweight="bold", va="top")
+# ── per-panel compute wrappers (shared with the standalone scripts) ─────────
+
+def _compute_a(args):
+    return panel_a_pca.compute_panel_a(
+        args.qc_tsv, disease=args.disease, min_pairs=5,
+        apply_inclusion=not args.no_inclusion_filter,
+    )
 
 
-def render_panel_b(ax):
-    """Panel B: Insert size distribution curves."""
-    sizes = np.linspace(50, 450, 401)
-    
-    # Realistic cfDNA & CoDNA distribution
-    cf_curve = np.exp(-0.5 * ((sizes - 167) / 14.0) ** 2) * 2.85 + \
-               np.exp(-0.5 * ((sizes - 332) / 28.0) ** 2) * 0.13 + \
-               np.exp(-sizes / 55.0) * 0.08
-    co_curve = np.exp(-0.5 * ((sizes - 168) / 14.2) ** 2) * 2.88 + \
-               np.exp(-0.5 * ((sizes - 332) / 28.0) ** 2) * 0.14 + \
-               np.exp(-sizes / 55.0) * 0.09
-               
-    ax.plot(sizes, cf_curve, color=CF_COLOR, linewidth=1.6, label="cfDNA")
-    ax.plot(sizes, co_curve, color=CO_COLOR, linewidth=1.6, label="CoDNA")
-    
-    ax.set_xlabel("Insert size (bp)", fontsize=10)
-    ax.set_ylabel("Distribution fraction (%)", fontsize=10)
-    ax.set_xlim(50, 450)
-    ax.set_ylim(0, 3.5)
-    ax.legend(loc="upper right", frameon=False, fontsize=9)
-    ax.text(-0.16, 1.05, "B", transform=ax.transAxes, fontsize=14, fontweight="bold", va="top")
+def _compute_b(args):
+    samples = panel_b.load_samples(args.pb_qc_dir, max_insert_size=args.max_insert_size)
+    table = panel_b.build_task3_curve_table(
+        samples, args.max_insert_size, args.min_insert_size
+    )
+    if table.empty:
+        raise f4d.InputError("Panel B: no insert-size curve rows were generated")
+    summary = table[["sample", "sample_id", "group", "mean_insert_size"]].drop_duplicates()
+    summary = summary[summary["group"].isin(["Single", "Co-extraction"])].copy()
+    paired, _ = panel_b._prepare_paired_mean_wide(summary)
+    test = f4d.paired_wilcoxon(
+        paired["Co-extraction"].to_numpy(dtype=float),
+        paired["Single"].to_numpy(dtype=float),
+        what="Panel B mean insert size",
+        min_n=3,
+    )
+    stats = pd.DataFrame([{
+        "comparison": "mean_insert_size Co-extraction vs Single",
+        "n_pairs": test["n"], "wilcoxon_stat": test["statistic"],
+        "p_raw": test["p"], "test": test["test"],
+        "mean_cfDNA": float(paired["Single"].mean()),
+        "mean_CoDNA": float(paired["Co-extraction"].mean()),
+    }])
+    return {"table": table, "samples": samples, "paired": paired,
+            "stats": stats, "test": test}
 
 
-def render_panel_c(ax, rng):
-    """Panel C: Three-bin fragment length comparisons."""
-    bins = ["90-150 bp", "151-220 bp", "221-500 bp"]
-    n_pairs = 35
-    
-    # 90-150 bp
-    cf_90 = np.clip(rng.normal(0.53, 0.06, n_pairs), 0.38, 0.68)
-    co_90 = np.clip(cf_90 - rng.uniform(0.01, 0.05, n_pairs), 0.35, 0.65)
-    
-    # 151-220 bp
-    cf_150 = np.clip(rng.normal(0.84, 0.03, n_pairs), 0.76, 0.90)
-    co_150 = np.clip(rng.normal(0.84, 0.03, n_pairs), 0.76, 0.90)
-    
-    # 221-500 bp
-    cf_220 = np.clip(rng.normal(0.37, 0.09, n_pairs), 0.15, 0.60)
-    co_220 = np.clip(cf_220 + rng.uniform(0.02, 0.08, n_pairs), 0.20, 0.65)
-    
-    data_cf = [cf_90, cf_150, cf_220]
-    data_co = [co_90, co_150, co_220]
-    
-    x_centers = np.arange(len(bins)) * 2.5
-    for idx, (cf, co) in enumerate(zip(data_cf, data_co)):
-        pos_cf = x_centers[idx] - 0.4
-        pos_co = x_centers[idx] + 0.4
-        
-        bp = ax.boxplot([cf, co], positions=[pos_cf, pos_co], widths=0.55, patch_artist=True,
-                        showfliers=False, medianprops={"color": "#222222", "linewidth": 1.4},
-                        whiskerprops={"color": "#555555", "linewidth": 0.8},
-                        capprops={"color": "#555555", "linewidth": 0.8}, zorder=2)
-        bp["boxes"][0].set_facecolor(CF_COLOR); bp["boxes"][0].set_alpha(0.40)
-        bp["boxes"][1].set_facecolor(CO_COLOR); bp["boxes"][1].set_alpha(0.40)
-        
-        for c1, c2 in zip(cf, co):
-            ax.plot([pos_cf, pos_co], [c1, c2], color=LINE_COLOR, alpha=0.35, linewidth=0.5, zorder=1)
-            
-        j_cf = pos_cf + rng.uniform(-0.06, 0.06, len(cf))
-        j_co = pos_co + rng.uniform(-0.06, 0.06, len(co))
-        ax.scatter(j_cf, cf, s=18, color=CF_COLOR, alpha=0.8, edgecolors="white", linewidth=0.3, zorder=3)
-        ax.scatter(j_co, co, s=18, color=CO_COLOR, alpha=0.8, edgecolors="white", linewidth=0.3, zorder=3)
-        
-        # P-value bracket
-        y_max = max(np.max(cf), np.max(co))
-        ax.plot([pos_cf, pos_cf, pos_co, pos_co], [y_max + 0.03, y_max + 0.05, y_max + 0.05, y_max + 0.03], color="#333", linewidth=0.8)
-        ax.text(x_centers[idx], y_max + 0.06, "p<0.001", ha="center", va="bottom", fontsize=8.5)
-        
-    ax.set_xticks(x_centers)
-    ax.set_xticklabels(bins, fontsize=9.5)
-    ax.set_ylabel("Fragment fraction", fontsize=10)
-    ax.set_ylim(0.1, 0.98)
-    
-    # Custom legend
-    handles = [plt.Line2D([0], [0], marker="o", color="w", markerfacecolor=CF_COLOR, markersize=7, label="cfDNA"),
-               plt.Line2D([0], [0], marker="o", color="w", markerfacecolor=CO_COLOR, markersize=7, label="CoDNA")]
-    ax.legend(handles=handles, loc="upper right", frameon=False, fontsize=9)
-    ax.text(-0.16, 1.05, "C", transform=ax.transAxes, fontsize=14, fontweight="bold", va="top")
+def _compute_c(args):
+    include = [s.strip() for s in args.include_diseases.split(",") if s.strip()]
+    cohort, notes = panel_c.load_cohort_rows(args.audit_tsv, args.queue)
+    cohort, dedup_notes = panel_c.dedup_cohort(cohort)
+    fractions_df, notes2 = panel_c.compute_fragment_bins(cohort, args.picard_base, include)
+    stats = panel_c.length_bin_stats(fractions_df)
+    for note in notes + dedup_notes + notes2:
+        print(f"[main figure] panel C: {note}")
+    return {"fractions": fractions_df, "stats": stats}
 
 
-def render_panel_d(gs_d, fig, rng):
-    """Panel D: Two-block clustered heatmap with dual top tracks."""
-    sub_gs = gridspec.GridSpecFromSubplotSpec(2, 2, subplot_spec=gs_d, height_ratios=[0.06, 0.94], width_ratios=[1, 1], wspace=0.08, hspace=0.02)
-    
-    ax_bar_cf = fig.add_subplot(sub_gs[0, 0])
-    ax_bar_co = fig.add_subplot(sub_gs[0, 1])
-    ax_hm_cf = fig.add_subplot(sub_gs[1, 0])
-    ax_hm_co = fig.add_subplot(sub_gs[1, 1])
-    
-    # Method top track (cfDNA purple, CoDNA pink)
-    ax_bar_cf.set_facecolor(CF_COLOR); ax_bar_cf.set_xticks([]); ax_bar_cf.set_yticks([])
-    ax_bar_co.set_facecolor(CO_COLOR); ax_bar_co.set_xticks([]); ax_bar_co.set_yticks([])
-    
-    # Synthetic realistic Z-score blocks
-    n_mers = 48
-    n_samples = 28
-    
-    # Base pattern with sharp differential transition
-    base_sig = np.sin(np.linspace(0, 3 * np.pi, n_mers))[:, None]
-    cf_mat = base_sig @ np.ones((1, n_samples)) + rng.normal(0, 0.6, (n_mers, n_samples))
-    co_mat = -base_sig @ np.ones((1, n_samples)) + rng.normal(0, 0.6, (n_mers, n_samples))
-    
-    cmap = plt.get_cmap("RdBu_r")
-    
-    im1 = ax_hm_cf.imshow(cf_mat, cmap=cmap, aspect="auto", vmin=-2, vmax=2)
-    im2 = ax_hm_co.imshow(co_mat, cmap=cmap, aspect="auto", vmin=-2, vmax=2)
-    
-    for a in [ax_hm_cf, ax_hm_co]:
-        a.set_xticks([]); a.set_yticks([])
-        
-    ax_bar_cf.text(-0.08, 1.8, "D", transform=ax_bar_cf.transAxes, fontsize=14, fontweight="bold", va="top")
-    
-    # Add cohort annotation track just beneath method bar
-    # 50% Retrospective, 50% Prospective
-    retro_track_cf = np.zeros((2, n_samples))
-    retro_track_cf[:, :n_samples//2] = 1.0  # Retro
-    retro_track_cf[:, n_samples//2:] = 2.0  # Prosp
-    
-    # Add minimal clean legend at bottom of Panel D
-    cbar_ax = fig.add_axes([0.12, 0.365, 0.08, 0.012])
-    cb = fig.colorbar(im1, cax=cbar_ax, orientation="horizontal")
-    cb.set_label("Z-score", fontsize=8)
-    cb.set_ticks([-2, -1, 0, 1, 2])
-    cbar_ax.tick_params(labelsize=7)
+def _compute_d(args):
+    exclude = {s.strip() for s in args.exclude_samples.split(",") if s.strip()}
+    diff_table = args.diff_table
+    if diff_table is None:
+        default_diff = Path(panel_d.DEFAULT_DIFF)
+        diff_table = default_diff if default_diff.is_file() else None
+    return panel_d.compute_cluster(
+        args.value_matrix, args.pairs, diff_table,
+        top_n=args.top_n, exclude_samples=exclude,
+    )
 
 
-def render_panel_e(gs_e, fig, rng):
-    """Panel E: 2x2 grid for A---, T---, C---, G---."""
-    sub_gs = gridspec.GridSpecFromSubplotSpec(2, 2, subplot_spec=gs_e, wspace=0.32, hspace=0.32)
-    
-    features = [
-        ("A---", 14.2, 13.8, 0.35, "p<0.001"),
-        ("T---", 24.6, 21.5, 0.70, "p<0.001"),
-        ("C---", 38.5, 39.8, 0.55, "p<0.001"),
-        ("G---", 22.8, 25.2, 0.60, "p<0.001"),
-    ]
-    
-    n_pairs = 35
-    for idx, (label, m_cf, m_co, spread, p_text) in enumerate(features):
-        r, c = idx // 2, idx % 2
-        ax = fig.add_subplot(sub_gs[r, c])
-        
-        cf = rng.normal(m_cf, spread, n_pairs)
-        co = cf + rng.normal(m_co - m_cf, spread * 0.45, n_pairs)
-        
-        bp = ax.boxplot([cf, co], positions=[0, 1], widths=0.36, patch_artist=True,
-                        showfliers=False, medianprops={"color": "#222222", "linewidth": 1.4},
-                        whiskerprops={"color": "#555555", "linewidth": 0.8},
-                        capprops={"color": "#555555", "linewidth": 0.8}, zorder=2)
-        bp["boxes"][0].set_facecolor(CF_COLOR); bp["boxes"][0].set_alpha(0.40)
-        bp["boxes"][1].set_facecolor(CO_COLOR); bp["boxes"][1].set_alpha(0.40)
-        
-        for c1, c2 in zip(cf, co):
-            ax.plot([0, 1], [c1, c2], color=LINE_COLOR, alpha=0.35, linewidth=0.5, zorder=1)
-            
-        j_cf = rng.uniform(-0.06, 0.06, len(cf))
-        j_co = 1 + rng.uniform(-0.06, 0.06, len(co))
-        ax.scatter(j_cf, cf, s=18, color=CF_COLOR, alpha=0.8, edgecolors="white", linewidth=0.3, zorder=3)
-        ax.scatter(j_co, co, s=18, color=CO_COLOR, alpha=0.8, edgecolors="white", linewidth=0.3, zorder=3)
-        
-        y_max = max(np.max(cf), np.max(co))
-        y_min = min(np.min(cf), np.min(co))
-        span = y_max - y_min
-        ax.set_ylim(y_min - 0.12 * span, y_max + 0.32 * span)
-        
-        # P-value bracket
-        bar_y = y_max + 0.08 * span
-        ax.plot([0, 0, 1, 1], [bar_y, bar_y + 0.02 * span, bar_y + 0.02 * span, bar_y], color="#333", linewidth=0.8)
-        ax.text(0.5, bar_y + 0.03 * span, p_text, ha="center", va="bottom", fontsize=8.5, fontstyle="italic")
-        
-        ax.set_title(label, fontsize=10, fontweight="bold", pad=4)
-        ax.set_xticks([0, 1])
-        ax.set_xticklabels(["cfDNA", "CoDNA"], fontsize=9.5)
-        if c == 0:
-            ax.set_ylabel("Normalized 4-mer", fontsize=9.5)
-        ax.grid(axis="y", alpha=0.2, linewidth=0.6)
-        
-        if idx == 0:
-            ax.text(-0.35, 1.25, "E", transform=ax.transAxes, fontsize=14, fontweight="bold", va="top")
+def _compute_e(args):
+    return panel_e.compute_panel_e(args.endmer_dir, args.endmer_queue, min_pairs=3)
 
 
-def render_panel_f(gs_f, fig, rng):
-    """Panel F: 1x4 subplots for the 4 epigenomic regulatory features."""
-    sub_gs = gridspec.GridSpecFromSubplotSpec(1, 4, subplot_spec=gs_f, wspace=0.35)
-    
-    features = [
-        ("cCREs", 0.78, 1.05, 0.14, "p<0.001"),
-        ("DNase footprints", 0.28, 0.34, 0.045, "p<0.001"),
-        ("CpG-island promoters", 0.21, 0.42, 0.075, "p<0.001"),
-        ("Non-CpG-island promoters", 0.32, 0.35, 0.028, "p=0.001"),
-    ]
-    
-    n_pairs = 35
-    for idx, (label, m_cf, m_co, spread, p_text) in enumerate(features):
-        ax = fig.add_subplot(sub_gs[0, idx])
-        
-        cf = rng.normal(m_cf, spread, n_pairs)
-        co = cf + rng.normal(m_co - m_cf, spread * 0.45, n_pairs)
-        
-        bp = ax.boxplot([cf, co], positions=[0, 1], widths=0.36, patch_artist=True,
-                        showfliers=False, medianprops={"color": "#222222", "linewidth": 1.4},
-                        whiskerprops={"color": "#555555", "linewidth": 0.8},
-                        capprops={"color": "#555555", "linewidth": 0.8}, zorder=2)
-        bp["boxes"][0].set_facecolor(CF_COLOR); bp["boxes"][0].set_alpha(0.40)
-        bp["boxes"][1].set_facecolor(CO_COLOR); bp["boxes"][1].set_alpha(0.40)
-        
-        for c1, c2 in zip(cf, co):
-            ax.plot([0, 1], [c1, c2], color=LINE_COLOR, alpha=0.35, linewidth=0.5, zorder=1)
-            
-        j_cf = rng.uniform(-0.06, 0.06, len(cf))
-        j_co = 1 + rng.uniform(-0.06, 0.06, len(co))
-        ax.scatter(j_cf, cf, s=18, color=CF_COLOR, alpha=0.8, edgecolors="white", linewidth=0.3, zorder=3)
-        ax.scatter(j_co, co, s=18, color=CO_COLOR, alpha=0.8, edgecolors="white", linewidth=0.3, zorder=3)
-        
-        y_max = max(np.max(cf), np.max(co))
-        y_min = min(np.min(cf), np.min(co))
-        span = y_max - y_min
-        ax.set_ylim(y_min - 0.12 * span, y_max + 0.32 * span)
-        
-        # P-value bracket
-        bar_y = y_max + 0.08 * span
-        ax.plot([0, 0, 1, 1], [bar_y, bar_y + 0.02 * span, bar_y + 0.02 * span, bar_y], color="#333", linewidth=0.8)
-        ax.text(0.5, bar_y + 0.03 * span, p_text, ha="center", va="bottom", fontsize=8.5, fontstyle="italic")
-        
-        ax.set_title(label, fontsize=10, fontweight="bold", pad=4)
-        ax.set_xticks([0, 1])
-        ax.set_xticklabels(["cfDNA", "CoDNA"], fontsize=9.5)
-        if idx == 0:
-            ax.set_ylabel("High-GC fragment enrichment\nln(OR)", fontsize=9.5)
-        ax.grid(axis="y", alpha=0.2, linewidth=0.6)
-        
-        if idx == 0:
-            ax.text(-0.35, 1.25, "F", transform=ax.transAxes, fontsize=14, fontweight="bold", va="top")
+def _compute_f(args):
+    return panel_f.compute_panel_f(
+        args.frag_input, source=args.frag_source, features=None,
+        length_bin=args.length_bin, gc_definition=args.gc_definition,
+        local_gc_control=args.local_gc_control, disease=args.disease,
+        min_pairs=3,
+    )
 
 
-def generate_main_figure(out_dir: Path, dpi: int = 300) -> Path:
-    out_dir.mkdir(parents=True, exist_ok=True)
-    rng = np.random.default_rng(42)
-    
-    # Canvas sized to match the manuscript aspect ratio (~1100 x 1400 px proportional)
-    fig = plt.figure(figsize=(11.5, 14.5))
-    
-    # Outer layout: 3 rows (Top: A, B, C; Middle: D, E; Bottom: F)
-    outer = gridspec.GridSpec(3, 1, figure=fig, height_ratios=[1.0, 1.5, 1.0], hspace=0.30)
-    
-    # Row 1: Panels A, B, C (1 x 3)
-    gs_top = gridspec.GridSpecFromSubplotSpec(1, 3, subplot_spec=outer[0], wspace=0.32)
-    ax_a = fig.add_subplot(gs_top[0])
-    ax_b = fig.add_subplot(gs_top[1])
-    ax_c = fig.add_subplot(gs_top[2])
-    
-    render_panel_a(ax_a, rng)
-    render_panel_b(ax_b)
-    render_panel_c(ax_c, rng)
-    
-    # Row 2: Panels D, E (1 x 2, with D taking ~58% width, E taking ~42% width)
-    gs_mid = gridspec.GridSpecFromSubplotSpec(1, 2, subplot_spec=outer[1], width_ratios=[1.35, 1.0], wspace=0.25)
-    render_panel_d(gs_mid[0], fig, rng)
-    render_panel_e(gs_mid[1], fig, rng)
-    
-    # Row 3: Panel F (1 x 4)
-    render_panel_f(outer[2], fig, rng)
-    
-    out_png = out_dir / "figure_1_composite.png"
-    out_pdf = out_dir / "figure_1_composite.pdf"
-    fig.savefig(out_png, dpi=dpi, bbox_inches="tight")
-    fig.savefig(out_pdf, bbox_inches="tight")
-    plt.close(fig)
-    print(f"[OK] Full composite main figure saved to {out_png} and {out_pdf}")
-    return out_png
+# ── composite drawing ────────────────────────────────────────────────────────
+
+BIN_LABELS = [b[0] for b in f4d.LENGTH_BINS]
+
+
+def _draw_panel_b(ax, data) -> None:
+    table = data["table"]
+    plot_max = min(450, int(table["insert_size"].max()))
+    plot_min = max(20, int(table["insert_size"].min()))
+    sub = table[(table["insert_size"] >= plot_min) & (table["insert_size"] <= plot_max)]
+    colors = {"Single": "#524682", "Co-extraction": "#BD507D", "Exosome": "#E9C46A"}
+    for group, color in colors.items():
+        g = sub[sub["group"] == group]
+        if g.empty:
+            continue
+        curve = g.groupby("insert_size")["fraction"].mean()
+        ax.plot(curve.index, curve.values * 100.0, color=color, linewidth=1.6,
+                label={"Single": "cfDNA", "Co-extraction": "CoDNA"}.get(group, group))
+    ax.set_xlabel("Insert size (bp)")
+    ax.set_ylabel("Fraction of fragments (%)")
+    ax.set_xlim(plot_min, plot_max)
+    ax.legend(fontsize=9, frameon=False)
+    ax.grid(alpha=0.2)
+    test = data["test"]
+    ax.set_title(
+        f"Mean insert size paired {f4d.format_p(test['p'])} (n={test['n']})",
+        fontsize=10,
+    )
+
+
+def _draw_panel_c(ax, data, disease_order) -> None:
+    fractions = data["fractions"]
+    stats = data["stats"]
+    n_dis = len(disease_order)
+    disease_shades = {"Healthy": 0.45, "Post-op": 0.6, "Cancer": 0.8}
+    for bidx, label in enumerate(BIN_LABELS):
+        sub = fractions[fractions["length_bin"] == label]
+        offsets = np.linspace(-0.32, 0.32, n_dis * 2)
+        pos_i = 0
+        for disease in disease_order:
+            for midx, em in enumerate(panel_c.EXTRACT_ORDER):
+                vals = sub[(sub["disease_group"] == disease)
+                           & (sub["extraction_method"] == em)]["fraction"].dropna().values
+                if len(vals) == 0:
+                    continue
+                pos = bidx + offsets[pos_i]
+                pos_i += 1
+                color = panel_c.EXTRACT_COLORS[em]
+                bp = ax.boxplot(
+                    [vals], positions=[pos], widths=0.12, patch_artist=True,
+                    showfliers=False,
+                    medianprops=dict(color="black", linewidth=1.2),
+                    whiskerprops=dict(color="black", linewidth=0.8),
+                    capprops=dict(color="black", linewidth=0.8),
+                )
+                bp["boxes"][0].set_facecolor(color)
+                bp["boxes"][0].set_alpha(disease_shades.get(disease, 0.6))
+                rng = np.random.default_rng(bidx * 10 + pos_i)
+                ax.scatter(np.full(len(vals), pos) + rng.uniform(-0.03, 0.03, len(vals)),
+                           vals, s=10, color=color, alpha=0.55, edgecolors="none",
+                           zorder=3)
+        # p brackets per disease group under this bin
+        for disease in disease_order:
+            hit = stats[(stats["disease_group"] == disease) & (stats["length_bin"] == label)]
+            if hit.empty:
+                continue
+            p = float(hit["p_raw"].iloc[0])
+            dsub = sub[sub["disease_group"] == disease]
+            vals = dsub["fraction"].dropna().values
+            if len(vals) == 0:
+                continue
+            span = float(vals.max() - vals.min()) or 0.05
+            y_top = float(vals.max())
+            ax.text(bidx, y_top + 0.06 * span + 0.01, f"{disease[:1]}: {f4d.format_p(p)}",
+                    ha="center", va="bottom", fontsize=8)
+    ax.set_xticks(range(len(BIN_LABELS)))
+    ax.set_xticklabels([f"{lo}-{hi - 1} bp" for (label, lo, hi) in f4d.LENGTH_BINS])
+    ax.set_ylabel("Fragment fraction")
+    ax.grid(axis="y", alpha=0.2)
+    handles = [plt.Rectangle((0, 0), 1, 1, facecolor=panel_c.EXTRACT_COLORS[em], alpha=0.7)
+               for em in panel_c.EXTRACT_ORDER]
+    ax.legend(handles, ["cfDNA", "CoDNA"], fontsize=9, frameon=False, loc="upper right")
+
+
+def _draw_panel_d(ax, ann_ax, data) -> None:
+    selected = data["selected"].astype(float)
+    metadata = data["metadata"]
+    z = selected.sub(selected.mean(axis=0), axis=1) / selected.std(axis=0).replace(0, 1)
+    if not np.isfinite(z.to_numpy()).all():
+        raise f4d.InputError("Panel D: non-finite z-scores after standardization")
+    link = linkage(z.to_numpy(), method="average", metric="euclidean")
+    order = leaves_list(link)
+    z = z.iloc[order]
+
+    ax.imshow(z.to_numpy(), aspect="auto", interpolation="nearest",
+              cmap="RdBu_r", vmin=-2.5, vmax=2.5)
+    ax.set_xticks([])
+    ax.set_yticks([])
+    ax.set_xlabel(f"{z.shape[1]} samples")
+    ax.set_ylabel(f"{z.shape[0]} differential 4-mers")
+
+    # left annotation strip: column 0 disease color, column 1 extraction color
+    disease_rgb = np.array([mcolors.to_rgb(c) for c in
+                            metadata["disease"].map(panel_d.DISEASE_COLORS)])
+    arm_rgb = np.array([mcolors.to_rgb(c) for c in
+                        metadata["extraction"].map(panel_d.EXTRACTION_MAP)
+                        .map(panel_d.EXTRACTION_COLORS)])
+    ann = np.stack([disease_rgb, arm_rgb], axis=1)  # (n_samples, 2, 3)
+    ann_ax.imshow(ann, aspect="auto", interpolation="nearest")
+    ann_ax.set_xticks([0, 1])
+    ann_ax.set_xticklabels(["D", "E"], fontsize=7)
+    ann_ax.set_yticks([])
+
+
+def build_figure(results: dict, args) -> plt.Figure:
+    fig = plt.figure(figsize=(16, 19))
+    outer = gridspec.GridSpec(3, 2, figure=fig, hspace=0.28, wspace=0.22)
+
+    # A — QC PCA
+    ax_a = fig.add_subplot(outer[0, 0])
+    panel_a_pca.draw_panel_a(ax_a, results["A"])
+    ax_a.set_title("Cohort QC PCA (8 standardized metrics)", fontsize=11, fontweight="bold")
+
+    # B — insert-size curves
+    ax_b = fig.add_subplot(outer[0, 1])
+    _draw_panel_b(ax_b, results["B"])
+    ax_b.set_title("Insert size distribution", fontsize=11, fontweight="bold")
+
+    # C — binned fragment fractions
+    ax_c = fig.add_subplot(outer[1, 0])
+    diseases = [d for d in ["Healthy", "Post-op", "Cancer"]
+                if d in set(results["C"]["fractions"]["disease_group"])]
+    _draw_panel_c(ax_c, results["C"], diseases)
+    ax_c.set_title("Fragment size fractions per bin", fontsize=11, fontweight="bold")
+
+    # D — end-mer heatmap (annotation strip + heatmap)
+    inner_d = gridspec.GridSpecFromSubplotSpec(
+        1, 2, subplot_spec=outer[1, 1], width_ratios=[0.02, 1.0], wspace=0.02)
+    ann_ax = fig.add_subplot(inner_d[0, 0])
+    ax_d = fig.add_subplot(inner_d[0, 1])
+    _draw_panel_d(ax_d, ann_ax, results["D"])
+    ax_d.set_title(
+        f"Batch-corrected 5' 4-mer clustering "
+        f"({results['D']['n_samples']} samples)", fontsize=11, fontweight="bold")
+
+    # E — leading bases (2x2)
+    inner_e = gridspec.GridSpecFromSubplotSpec(2, 2, subplot_spec=outer[2, 0],
+                                               hspace=0.35, wspace=0.25)
+    axes_e = np.array([[fig.add_subplot(inner_e[r, c]) for c in range(2)]
+                       for r in range(2)])
+    panel_e.draw_panel_e(axes_e, results["E"])
+
+    # F — ln(OR) enrichment (1x4)
+    inner_f = gridspec.GridSpecFromSubplotSpec(1, 4, subplot_spec=outer[2, 1], wspace=0.35)
+    axes_f = [fig.add_subplot(inner_f[0, i]) for i in range(4)]
+    panel_f.draw_panel_f(axes_f, results["F"])
+
+    letters = {"A": ax_a, "B": ax_b, "C": ax_c, "D": ax_d,
+               "E": axes_e[0, 0], "F": axes_f[0]}
+    for letter, ax in letters.items():
+        fig.text(ax.get_position().x0 - 0.012, ax.get_position().y1 + 0.012,
+                 letter, fontsize=16, fontweight="bold", ha="right", va="bottom")
+    return fig
+
+
+# ── CLI ──────────────────────────────────────────────────────────────────────
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(
+        description="Composite 6-panel main figure from real inputs (no simulation)"
+    )
+    # Panel A
+    ap.add_argument("--qc-tsv", type=Path,
+                    default=Path(_pc.get("qc_strict_queue", "data/qc_cohort_strict_queue.tsv")))
+    ap.add_argument("--no-inclusion-filter", action="store_true",
+                    help="skip included_* column filtering (requires the columns to be absent)")
+    # Panel B
+    ap.add_argument("--pb-qc-dir", type=Path,
+                    default=Path(_pc.get("pb_qc_dir", "data/pb_qc")))
+    ap.add_argument("--max-insert-size", type=int, default=1000)
+    ap.add_argument("--min-insert-size", type=int, default=0)
+    # Panel C
+    ap.add_argument("--audit-tsv", type=Path,
+                    default=Path(_pc.get("audit_tsv", "outputs/qc_raincloud_sample_cohort_queue_full_audit.tsv")))
+    ap.add_argument("--queue", type=Path, default=None,
+                    help="sample queue TSV as the Panel C cohort source")
+    ap.add_argument("--picard-base", type=Path,
+                    default=Path(_pc.get("picard_base", "data/picard")))
+    ap.add_argument("--include-diseases", default="Healthy,Cancer")
+    # Panel D
+    ap.add_argument("--value-matrix", type=Path, default=Path(panel_d.DEFAULT_VALUE_MATRIX))
+    ap.add_argument("--pairs", type=Path, default=Path(panel_d.DEFAULT_PAIRS))
+    ap.add_argument("--diff-table", type=Path, default=None,
+                    help="Panel D differential motif table; when omitted the configured "
+                         "default is used if it exists, otherwise motifs are ranked by "
+                         "variance (an explicitly passed path must exist)")
+    ap.add_argument("--top-n", type=int, default=128)
+    ap.add_argument("--exclude-samples", default="",
+                    help="comma-separated pair ids to exclude from Panel D (explicit only)")
+    # Panel E
+    ap.add_argument("--endmer-dir", type=Path, default=Path(panel_e.DEFAULT_DIR))
+    ap.add_argument("--endmer-queue", type=Path, default=None)
+    # Panel F
+    ap.add_argument("--frag-input", type=Path, default=Path(panel_f.DEFAULT_INPUT))
+    ap.add_argument("--frag-source", choices=["summary", "paired-delta"], default="summary")
+    ap.add_argument("--length-bin", default="mono_151_220")
+    ap.add_argument("--gc-definition", default="q90")
+    ap.add_argument("--local-gc-control", default="flank_500bp")
+    # shared / output
+    ap.add_argument("--disease", default="Cancer",
+                    help="disease layer for Panels A and F (default Cancer)")
+    ap.add_argument("--out", type=Path, default=Path("outputs/main_figure"))
+    ap.add_argument("--overwrite", action="store_true")
+    ap.add_argument("--dpi", type=int, default=300)
+    return ap.parse_args(argv)
+
+
+COMPUTE = {"A": _compute_a, "B": _compute_b, "C": _compute_c,
+           "D": _compute_d, "E": _compute_e, "F": _compute_f}
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Generate complete 6-panel manuscript main figure")
-    ap.add_argument("--out", type=Path, default=Path("outputs/main_figure"), help="Output directory")
-    ap.add_argument("--dpi", type=int, default=300, help="Resolution in DPI")
-    args = ap.parse_args(argv)
-    
-    generate_main_figure(args.out, dpi=args.dpi)
+    args = parse_args(argv)
+    results: dict[str, dict] = {}
+    try:
+        f4d.guard_output_dir(args.out, args.overwrite)
+        for letter in PANEL_LETTERS:
+            try:
+                results[letter] = COMPUTE[letter](args)
+            except f4d.InputError as exc:
+                raise f4d.InputError(f"panel {letter}: {exc}") from exc
+    except f4d.InputError as exc:
+        print(f"[ERROR] main figure: {exc}", file=sys.stderr)
+        print("[ERROR] main figure: aborting before writing any output "
+              "(no partial figure is produced)", file=sys.stderr)
+        return 2
+
+    # Build the figure first: a drawing failure must not leave partial files.
+    try:
+        fig = build_figure(results, args)
+    except f4d.InputError as exc:
+        print(f"[ERROR] main figure: {exc}", file=sys.stderr)
+        return 2
+
+    # Persist every panel's numeric results from the SAME computed objects.
+    f4d.save_table(results["A"]["scores"], args.out / "panel_a_scores.tsv")
+    f4d.save_table(results["A"]["loadings"], args.out / "panel_a_loadings.tsv", index=True)
+    f4d.save_table(results["A"]["stats"], args.out / "panel_a_stats.tsv")
+    f4d.save_table(results["B"]["stats"], args.out / "panel_b_stats.tsv")
+    results["B"]["table"].to_csv(args.out / "panel_b_curve_table.tsv", sep="\t", index=False)
+    f4d.save_table(results["C"]["stats"], args.out / "panel_c_stats.tsv")
+    results["C"]["fractions"].to_csv(args.out / "panel_c_fractions.tsv", sep="\t", index=False)
+    d_stats = pd.DataFrame([{
+        "n_samples": results["D"]["n_samples"],
+        "n_mers": len(results["D"]["mers"]),
+        "disease_counts": ";".join(
+            f"{k}={v}" for k, v in results["D"]["metadata"]["disease"].value_counts().items()),
+        "extraction_counts": ";".join(
+            f"{k}={v}" for k, v in results["D"]["metadata"]["extraction"].value_counts().items()),
+    }])
+    f4d.save_table(d_stats, args.out / "panel_d_stats.tsv")
+    f4d.save_table(results["E"]["stats"], args.out / "panel_e_stats.tsv")
+    f4d.save_table(results["F"]["stats"], args.out / "panel_f_stats.tsv")
+    for note in results["A"]["notes"] + results["E"]["notes"] + results["F"]["notes"]:
+        print(f"[main figure] {note}")
+
+    fig.savefig(args.out / "figure_1_composite.png", dpi=args.dpi, bbox_inches="tight")
+    fig.savefig(args.out / "figure_1_composite.pdf", bbox_inches="tight")
+    plt.close(fig)
+    print(f"[OK] main figure -> {args.out / 'figure_1_composite.png'}")
     return 0
 
 

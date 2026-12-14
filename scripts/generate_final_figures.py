@@ -15,15 +15,29 @@ import matplotlib.pyplot as plt
 import matplotlib.gridspec as gridspec
 from pathlib import Path
 from scipy.stats import wilcoxon
-from fragmentomics_figure_counts import cohort_counts
-from fragmentomics_disease_stats import (
-    disease_heatmap_stats,
-    gc_control_stats,
-    source_consistency_stats,
-)
-
+import os as _os
 import sys as _sys
 from pathlib import Path as _P
+
+try:
+    from fragmentomics_figure_counts import cohort_counts
+    from fragmentomics_disease_stats import (
+        disease_heatmap_stats,
+        gc_control_stats,
+        source_consistency_stats,
+    )
+except ImportError as _exc:
+    # Legacy server-side entry point. Its companion modules only exist next to
+    # the production data; elsewhere it must fail fast instead of half-running.
+    print(
+        f"[ERROR] generate_final_figures.py is the legacy server-side figure "
+        f"script and cannot run here (missing dependency: {_exc}). The "
+        f"supported real-input entry point is scripts/generate_main_figure.py "
+        f"(driven by queue_runner.py --action figures --run).",
+        file=_sys.stderr,
+    )
+    _sys.exit(2)
+
 _sys.path.insert(0, str(_P(__file__).resolve().parents[1]))
 import pathconfig as _pc
 
@@ -32,7 +46,19 @@ OUT = _P("outputs/final_figures"); OUT.mkdir(parents=True, exist_ok=True)
 OUT.mkdir(parents=True, exist_ok=True)
 
 # ── Exclusion criteria ──
-EXCLUDE = {f"H{i}.recal" for i in range(1, 11)} | {"SH7.recal", "SB1.recal", "B1.recal"}
+# Exclusions are caller-supplied (EGFR_CO_EXCLUDE_SAMPLES, space- or
+# comma-separated recal sample suffixes); nothing is baked in here.
+EXCLUDE = {
+    tok for tok in
+    _os.environ.get("EGFR_CO_EXCLUDE_SAMPLES", "").replace(",", " ").split()
+    if tok
+}
+if not EXCLUDE:
+    print(
+        "[WARN] EGFR_CO_EXCLUDE_SAMPLES is empty: no samples will be filtered. "
+        "Set it to reproduce the historical exclusion policy.",
+        file=_sys.stderr,
+    )
 
 def load(name):
     df = pd.read_csv(V2 / name, sep="\t")
@@ -50,8 +76,9 @@ def keep_complete_pairs(df, pair_ids):
         return df
     return df[df["pair_id"].astype(str).isin(pair_ids)].copy()
 
-# Load and enforce the confirmed sample policy before any paired summary.
-# Strict 58-pair cohort: 45 Cancer + 13 Healthy (Post-op excluded).
+# Load and enforce the caller-supplied sample policy before any paired summary.
+# Cohort composition is derived from the data + EGFR_CO_EXCLUDE_SAMPLES, never
+# hard-coded here; Post-op pairs are filtered out downstream of the counts.
 thr = load("gc_thresholds.tsv")
 COHORT = cohort_counts(thr, exclude=EXCLUDE)
 COHORT["pair_ids"] = {str(pid) for pid in COHORT["pair_ids"]

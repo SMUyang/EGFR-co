@@ -6,11 +6,9 @@ Uses latest fragment end-mer CSVs from:
 - Baseline single extraction (stage1_b2): data/endmer/stage1_b2
 - Discovery cohort (first_fq) paired set: data/endmer/first_fq
 
-Corrected aliases:
-- raw03 NA-P1 -> B31 co-extraction
-- raw03 NA-2-SP4 -> B13 co-extraction
-- stage1_b2 NA-1-SP4 -> MQ10 single
-- stage1_b2 NA-2-SP4 -> B13 single
+Cross-batch alias rules and sample exclusions are supplied explicitly via
+--alias-tsv / --exclude-samples (see load_alias_table); no real sample ids
+are hard-coded in this script.
 """
 
 from __future__ import annotations
@@ -41,15 +39,41 @@ DEFAULT_OUT_DIR = Path("./end_mer_latest_paired_analysis")
 VALID_METRICS = ["normalized_5prime", "normalized_3prime", "oe_ratio_5prime", "oe_ratio_3prime"]
 DISEASE_ORDER = ["Healthy", "Cancer", "Post-op"]
 EXTRACTION_ORDER = ["Single", "Co-extraction"]
-EXCLUDED_SAMPLE_IDS = {"H1", "H2", "H3", "H4", "H5", "H6", "H7", "H8", "H9", "H10"}
+# Exclusions and (source, sample) -> (pair_id, extraction, disease) alias
+# rules are caller-supplied via --exclude-samples / --alias-tsv; no real
+# sample ids are baked into this script.
+SOURCE_SAMPLE_ALIASES: dict[tuple[str, str], tuple[str, str, str | None]] = {}
 
 
-SOURCE_SAMPLE_ALIASES = {
-    ("raw03_endmer", "NA-P1.recal"): ("B31", "co", "Cancer"),
-    ("raw03_endmer", "NA-2-SP4.recal"): ("B13", "co", "Cancer"),
-    ("stage1_b2_endmer", "NA-1-SP4.recal"): ("MQ10", "single", "Post-op"),
-    ("stage1_b2_endmer", "NA-2-SP4.recal"): ("B13", "single", "Cancer"),
-}
+def parse_exclude_samples(spec: str) -> set[str]:
+    """Comma-separated pair ids to exclude (explicit, no default list)."""
+    return {s.strip() for s in spec.split(",") if s.strip()}
+
+
+def load_alias_table(path: Path | None) -> dict[tuple[str, str], tuple[str, str, str | None]]:
+    """Optional TSV mapping columns source,sample,pair_id,arm[,disease].
+
+    ``arm`` uses the script's own extraction labels (single/co); an empty
+    ``disease`` cell means unknown (filled later from the paired Co arm).
+    """
+    if path is None:
+        return {}
+    df = pd.read_csv(path, sep="\t", dtype=str, keep_default_na=False)
+    need = {"source", "sample", "pair_id", "arm"}
+    missing = need - set(df.columns)
+    if missing:
+        raise ValueError(f"alias table {path} missing required columns: {sorted(missing)}")
+    rules: dict[tuple[str, str], tuple[str, str, str | None]] = {}
+    for _, r in df.iterrows():
+        key = (str(r["source"]).strip(), str(r["sample"]).strip())
+        if not all(key) or not str(r["pair_id"]).strip():
+            raise ValueError(f"alias table {path} has a row with blank source/sample/pair_id")
+        if key in rules:
+            raise ValueError(f"alias table {path} has duplicate rules for {key}")
+        disease = str(r.get("disease", "")).strip()
+        rules[key] = (str(r["pair_id"]).strip(), str(r["arm"]).strip(),
+                      disease if disease else None)
+    return rules
 
 
 def sample_from_csv(path: Path) -> str:
@@ -440,7 +464,7 @@ def plot_endmer_diversity_boxplot(value_matrix: pd.DataFrame, pairs: pd.DataFram
     plt.close(fig)
 
 
-def main() -> None:
+def main() -> int:
     parser = argparse.ArgumentParser(description="Latest corrected paired end-mer analysis")
     parser.add_argument("--raw03-dir", type=Path, default=DEFAULT_RAW03_DIR)
     parser.add_argument("--stage1-b2-dir", type=Path, default=DEFAULT_STAGE1_B2_DIR)
@@ -450,7 +474,20 @@ def main() -> None:
     parser.add_argument("--metric", choices=VALID_METRICS, default="normalized_5prime")
     parser.add_argument("--top-heatmap", type=int, default=80)
     parser.add_argument("--top-bar", type=int, default=20)
+    parser.add_argument("--exclude-samples", default="",
+                        help="comma-separated pair ids to exclude (explicit, no default list)")
+    parser.add_argument("--alias-tsv", type=Path, default=None,
+                        help="optional TSV with columns source,sample,pair_id,arm[,disease] "
+                             "mapping cross-batch sample files to cohort pair ids")
     args = parser.parse_args()
+
+    try:
+        SOURCE_SAMPLE_ALIASES.clear()
+        SOURCE_SAMPLE_ALIASES.update(load_alias_table(args.alias_tsv))
+        excluded_ids = parse_exclude_samples(args.exclude_samples)
+    except (OSError, ValueError) as exc:
+        print(f"[ERROR] {exc}", file=_sys.stderr)
+        return 2
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     inventory = load_inventory({
@@ -468,7 +505,7 @@ def main() -> None:
             .set_index("pair_id")["disease"]
         )
         inventory.loc[first_fq[single_mask].index, "disease"] = first_fq.loc[single_mask, "pair_id"].map(co_map).values
-    inventory = inventory[~inventory["pair_id"].astype(str).isin(EXCLUDED_SAMPLE_IDS)].copy()
+    inventory = inventory[~inventory["pair_id"].astype(str).isin(excluded_ids)].copy()
     raw_manifest_samples = read_manifest_sample_names(args.raw03_manifest)
     pairs = build_correct_pairs(inventory, raw_manifest_samples)
     value_matrix = load_pair_value_matrix(pairs, args.metric)
@@ -486,7 +523,8 @@ def main() -> None:
     print(f"Pairs by set: {pairs.groupby('pair_set')['pair_id'].nunique().to_dict()}")
     print(f"Pairs by disease: {pairs.groupby('disease')['pair_id'].nunique().to_dict()}")
     print(f"Saved outputs to: {args.out_dir}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    _sys.exit(main())

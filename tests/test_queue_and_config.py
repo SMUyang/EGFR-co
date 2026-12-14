@@ -48,6 +48,7 @@ def test_queue_command_generation():
 # ── pathconfig reproducibility tests ──
 
 def test_pathconfig_three_tier(tmp_path, monkeypatch):
+    monkeypatch.setattr(pathconfig, "REPO_ROOT", tmp_path)
     # 1. default fallback
     assert str(pathconfig.get("raw03_dir", "DEFAULT")) == "DEFAULT"
     # 2. environment variable overrides default
@@ -71,9 +72,10 @@ def test_pathconfig_three_tier(tmp_path, monkeypatch):
     assert raised
 
 
-def test_pathconfig_new_template_aliases():
+def test_pathconfig_new_template_aliases(tmp_path, monkeypatch):
     """Verify paths.yaml using the standardized template keys resolves correctly."""
-    yaml_path = pathconfig.REPO_ROOT / "paths.yaml"
+    monkeypatch.setattr(pathconfig, "REPO_ROOT", tmp_path)
+    yaml_path = tmp_path / "paths.yaml"
     template_content = """
 Validation_dir: /data/val
 se: /data/se_dir

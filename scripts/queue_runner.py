@@ -31,10 +31,35 @@ def load_queue(path: str | Path) -> pd.DataFrame:
     p = Path(path)
     if not p.exists():
         raise FileNotFoundError(f"Queue file not found: {p}")
-    df = pd.read_csv(p, sep="\t")
+    # dtype=str + keep_default_na=False keeps numeric ids as text and empty
+    # cells as "" (never float NaN), so downstream `or`/filtering cannot
+    # mistake a missing value for a real one.
+    df = pd.read_csv(p, sep="\t", dtype=str, keep_default_na=False)
     missing = REQUIRED_COLUMNS - set(df.columns)
     if missing:
         raise ValueError(f"Queue file {p} missing required columns: {sorted(missing)}")
+    if df.empty:
+        raise ValueError(f"Queue file {p} has no sample rows (header-only table)")
+    blank = {
+        col: int((df[col].astype(str).str.strip() == "").sum())
+        for col in REQUIRED_COLUMNS
+    }
+    if any(blank.values()):
+        raise ValueError(
+            f"Queue file {p} has blank cells in required columns {blank}; "
+            "every row needs sample_id/pair_id/extraction_method"
+        )
+    dup_sample = df["sample_id"].duplicated(keep=False)
+    if dup_sample.any():
+        bad = sorted(df.loc[dup_sample, "sample_id"].astype(str).unique())[:10]
+        raise ValueError(f"Queue file {p} has duplicate sample_id values: {bad}")
+    dup_arm = df.duplicated(subset=["pair_id", "extraction_method"], keep=False)
+    if dup_arm.any():
+        bad = (df.loc[dup_arm, ["pair_id", "extraction_method"]]
+               .drop_duplicates().values.tolist()[:10])
+        raise ValueError(
+            f"Queue file {p} has duplicate (pair_id, extraction_method) rows: {bad}"
+        )
     return df
 
 
@@ -57,7 +82,7 @@ def cmd_endmer(df: pd.DataFrame, *, threads: int = 4, reference: str | None = No
     outdir = REPO / "data" / "endmer"
     ref_arg = f"--reference {shlex.quote(reference)} " if reference else ""
 
-    for _, row in df.dropna(subset=["bam_path"]).iterrows():
+    for _, row in df[df["bam_path"].astype(str).str.strip() != ""].iterrows():
         sample = row["sample_id"]
         bam = row["bam_path"]
         csv_out = row.get("endmer_csv") or str(outdir / f"{sample}.recal.end_mer.csv")
@@ -73,17 +98,38 @@ def cmd_endmer(df: pd.DataFrame, *, threads: int = 4, reference: str | None = No
     return cmds
 
 
-def cmd_figures(out_dir: str | Path | None = None) -> list[str]:
-    """Generate figure commands for Panels A, B, C, D, E, F, and the full composite figure."""
+def cmd_figures(out_dir: str | Path | None = None, queue_path: str | Path | None = None,
+                queue_df: pd.DataFrame | None = None) -> list[str]:
+    """Generate figure commands for Panels A, B, C, D, E, F, and the full composite figure.
+
+    When ``queue_path`` (and its loaded ``queue_df``) is supplied, the queue
+    manifest is passed explicitly to the panels that can consume it (Panel C
+    cohort, Panel E end-mer CSV locations) so the figures are driven by the
+    same real sample list instead of a directory scan.  All other inputs still
+    resolve through paths.yaml / EGFR_CO_* environment variables.
+    """
     out_base = Path(out_dir) if out_dir else REPO / "outputs"
+    if queue_path and queue_df is None:
+        # Direct API callers may pass only the path; load (and validate) it here
+        # so column detection below cannot silently degrade to no-queue mode.
+        queue_df = load_queue(queue_path)
+    queue_arg = ""
+    composite_args = ""
+    if queue_path:
+        missing = {"disease_group", "endmer_csv"} - set(queue_df.columns)
+        if missing:
+            raise ValueError(f"Figure queue {queue_path} missing required columns: {sorted(missing)}")
+        quoted_queue = shlex.quote(str(queue_path))
+        queue_arg = f" --queue {quoted_queue}"
+        composite_args = f"{queue_arg} --endmer-queue {quoted_queue}"
     return [
         f"python {shlex.quote(str(SCRIPTS / 'panel_a_pca.py'))} --out {shlex.quote(str(out_base / 'panel_a'))}",
         f"python {shlex.quote(str(SCRIPTS / 'panel_b_insert_size.py'))} --out-dir {shlex.quote(str(out_base / 'panel_b'))}",
-        f"python {shlex.quote(str(SCRIPTS / 'panel_c_fragment_bins.py'))}",
+        f"python {shlex.quote(str(SCRIPTS / 'panel_c_fragment_bins.py'))}{queue_arg} --out {shlex.quote(str(out_base / 'panel_c'))}",
         f"python {shlex.quote(str(SCRIPTS / 'panel_d_cluster_heatmap.py'))} --out-dir {shlex.quote(str(out_base / 'cluster_heatmap'))}",
-        f"python {shlex.quote(str(SCRIPTS / 'panel_e_mer_leading_bases.py'))} --out {shlex.quote(str(out_base / 'panel_e'))}",
+        f"python {shlex.quote(str(SCRIPTS / 'panel_e_mer_leading_bases.py'))}{queue_arg} --out {shlex.quote(str(out_base / 'panel_e'))}",
         f"python {shlex.quote(str(SCRIPTS / 'panel_f_epigenomic_enrichment.py'))} --out {shlex.quote(str(out_base / 'panel_f'))}",
-        f"python {shlex.quote(str(SCRIPTS / 'generate_main_figure.py'))} --out {shlex.quote(str(out_base / 'main_figure'))}",
+        f"python {shlex.quote(str(SCRIPTS / 'generate_main_figure.py'))}{composite_args} --out {shlex.quote(str(out_base / 'main_figure'))}",
     ]
 
 
@@ -98,7 +144,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--run", action="store_true", help="Execute generated commands via subprocess directly")
 
     args = ap.parse_args(argv)
-    df = load_queue(args.queue)
+    try:
+        df = load_queue(args.queue)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 2
     validate_pairs(df)
 
     if args.action == "validate":
@@ -109,7 +159,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.action in ("endmer", "all"):
         cmds.extend(cmd_endmer(df, threads=args.threads, reference=args.reference))
     if args.action in ("figures", "all"):
-        cmds.extend(cmd_figures(out_dir=args.out_dir))
+        try:
+            cmds.extend(cmd_figures(out_dir=args.out_dir, queue_path=args.queue, queue_df=df))
+        except ValueError as exc:
+            print(f"[ERROR] {exc}", file=sys.stderr)
+            return 2
 
     if not cmds:
         print("[INFO] No commands generated.", file=sys.stderr)
@@ -119,7 +173,15 @@ def main(argv: list[str] | None = None) -> int:
         import subprocess
         for c in cmds:
             print(f"Executing: {c}")
-            subprocess.run(c, shell=True, check=True)
+            argv = shlex.split(c)
+            proc = subprocess.run([sys.executable, *argv[1:]])
+            if proc.returncode != 0:
+                print(
+                    f"[ERROR] figure command failed with exit {proc.returncode}; "
+                    f"stopping (no success is reported): {c}",
+                    file=sys.stderr,
+                )
+                return proc.returncode if proc.returncode > 0 else 2
     else:
         print("\n".join(cmds))
 

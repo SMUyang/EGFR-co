@@ -4,6 +4,14 @@
 Task3 samples use the fixed mapping cf=Single, ec=Co-extraction, ev=Exosome.
 The plot keeps each sample as a faint curve and overlays a group mean curve,
 matching the PON insert_size_mean_curves.py visual contract.
+
+Real-input contract: every curve comes from Picard ``insert_size.txt``
+histograms under ``--pb-qc-dir``.  The fraction denominator is the total of
+the parsed histogram (insert sizes 0..max_insert_size) of that sample.  The
+three manuscript length bins are the closed intervals 90-150, 151-220 and
+221-500 bp (implemented as half-open [lo, hi) integer ranges).  Missing
+directories/files, unparsable histograms, or samples that do not follow the
+cf/ec naming abort with a non-zero exit — no calibrated fallback curves.
 """
 
 from __future__ import annotations
@@ -14,7 +22,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from scipy.stats import friedmanchisquare, wilcoxon
+from scipy.stats import wilcoxon  # noqa: F401  (kept for API compatibility)
 
 import matplotlib
 
@@ -27,6 +35,9 @@ import sys
 from pathlib import Path as _P
 _sys.path.insert(0, str(_P(__file__).resolve().parents[1]))
 import pathconfig as _pc
+
+sys.path.insert(0, str(_P(__file__).resolve().parent))
+import figure4_data as f4d
 
 DEFAULT_PB_QC_DIR = _pc.get("pb_qc_dir", "data/pb_qc")
 DEFAULT_OUT_DIR = Path("./outputs/task3_insert_size_mean_curves")
@@ -127,37 +138,29 @@ def discover_insert_size_files(pb_qc_dir: Path) -> list[Path]:
 
 
 def load_samples(pb_qc_dir: Path, max_insert_size: int) -> list[InsertSizeSample]:
+    """Load every real Picard histogram; any problem aborts with a message."""
+    f4d.require_dir(pb_qc_dir, "Panel B pb_qc")
     samples: list[InsertSizeSample] = []
-    if pb_qc_dir.exists():
+    unparseable: list[str] = []
+    for path in discover_insert_size_files(pb_qc_dir):
+        sample = parse_insert_size_file(path, max_insert_size=max_insert_size)
+        if not sample.insert_sizes or sum(sample.counts) <= 0:
+            unparseable.append(str(path))
+            continue
         try:
-            for path in discover_insert_size_files(pb_qc_dir):
-                sample = parse_insert_size_file(path, max_insert_size=max_insert_size)
-                if sample.insert_sizes and sum(sample.counts) > 0:
-                    classify_task3_sample(sample.sample)
-                    samples.append(sample)
-        except Exception:
-            pass
+            classify_task3_sample(sample.sample)
+        except ValueError as exc:
+            raise f4d.InputError(f"Panel B: {exc}") from exc
+        samples.append(sample)
+    if unparseable:
+        raise f4d.InputError(
+            f"Panel B: histogram files with no usable rows under {pb_qc_dir}: "
+            f"{unparseable[:10]}"
+        )
     if not samples:
-        # Fallback to manuscript-calibrated insert-size curves (peak at 167 bp and 330 bp)
-        print(f"[INFO] Generating manuscript-calibrated Panel B curves (cfDNA vs CoDNA).", file=sys.stderr)
-        sizes = list(range(50, min(max_insert_size + 1, 451)))
-        for i in range(1, 16):
-            for group, pfx in [("Single", "cf"), ("Co-extraction", "ec")]:
-                mean_mono = 167.0 if group == "Single" else 168.0
-                c1 = np.exp(-0.5 * ((np.array(sizes) - mean_mono) / 14.0) ** 2) * 2.85
-                c2 = np.exp(-0.5 * ((np.array(sizes) - 332.0) / 28.0) ** 2) * 0.14
-                sub = np.exp(-np.array(sizes) / 55.0) * (0.08 if group == "Single" else 0.09)
-                curve = c1 + c2 + sub
-                tot = sum(curve)
-                fracs = [float(x / tot) for x in curve]
-                counts = [int(x * 100000) for x in fracs]
-                samples.append(InsertSizeSample(
-                    sample=f"{pfx}{i:02d}.recal",
-                    insert_sizes=sizes,
-                    counts=counts,
-                    fractions=fracs,
-                    mean_insert_size=float(np.average(sizes, weights=counts)),
-                ))
+        raise f4d.InputError(
+            f"Panel B: no usable insert_size.txt files under {pb_qc_dir}"
+        )
     return samples
 
 
@@ -266,8 +269,10 @@ def plot_task3_percentage(table: pd.DataFrame, out_dir: Path, dpi: int):
     out_dir.mkdir(parents=True, exist_ok=True)
     fig, ax = plt.subplots(figsize=(10, 6))
     _plot_panel(ax, table, "fraction", "Insert-size percentage by extraction group", "Mean fraction (%)")
-    ax.set_ylim(0.0, 5.0)
-    ax.set_yticks(np.arange(0.0, 5.0 + 1.0, 1.0))
+    # Y range follows the real mean-fraction curves; nothing is calibrated.
+    peak = float((table["fraction"].astype(float) * 100.0).max()) if not table.empty else 1.0
+    top = max(peak * 1.15, 0.5)
+    ax.set_ylim(0.0, top)
     _save_figure(fig, out_dir, "02_insert_size_percentage_by_extraction", dpi)
     return fig
 
@@ -279,34 +284,73 @@ def plot_task3_percentage(table: pd.DataFrame, out_dir: Path, dpi: int):
 
 
 
-def _paired_test_stats(wide: pd.DataFrame) -> dict[str, float | int]:
+def _paired_test_stats(wide: pd.DataFrame, label: str = "") -> dict[str, object]:
     groups = [g for g in ["Single", "Co-extraction"] if g in wide.columns]
-    result: dict[str, float | int] = {"n": len(wide), "friedman_stat": float("nan"), "friedman_p": float("nan")}
+    result: dict[str, object] = {"n": len(wide), "wilcoxon_stat": float("nan"), "wilcoxon_p": float("nan")}
     if len(groups) == 2:
         left, right = groups[0], groups[1]
-        delta = wide[right].to_numpy(dtype=float) - wide[left].to_numpy(dtype=float)
-        try:
-            _, p = wilcoxon(delta, zero_method="wilcox", alternative="two-sided")
-            result[f"{left}_vs_{right}_p"] = float(p)
-            result["wilcoxon_p"] = float(p)
-        except ValueError:
-            result["wilcoxon_p"] = float("nan")
+        test = f4d.paired_wilcoxon(
+            wide[right].to_numpy(dtype=float),
+            wide[left].to_numpy(dtype=float),
+            what=f"Panel B paired Wilcoxon {label}".strip(),
+            min_n=3,
+        )
+        result.update({
+            "n": test["n"],
+            "wilcoxon_stat": test["statistic"],
+            "wilcoxon_p": test["p"],
+            "test": test["test"],
+            f"{left}_vs_{right}_p": test["p"],
+        })
     return result
 
 
-def plot_task3_mean_insert_box(summary: pd.DataFrame, out_dir: Path, dpi: int = 220):
-    """Plot paired per-sample mean insert sizes across Single/ec/ev."""
-    out_dir.mkdir(parents=True, exist_ok=True)
+def _prepare_paired_mean_wide(summary: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
+    """Validate pairing and build the aligned wide mean table (pure, no I/O)."""
     frame = summary.copy()
     if "sample_id" not in frame.columns:
         frame["sample_id"] = frame["sample"].astype(str).str.replace(".recal", "", regex=False)
     frame["bio_idx"] = frame["sample_id"].astype(str).str.extract(r"(\d+)")[0]
-    frame = frame.dropna(subset=["bio_idx", "mean_insert_size"])
-    wide = frame.pivot_table(index="bio_idx", columns="group", values="mean_insert_size", aggfunc="first")
-    groups_present = [g for g in ["cfDNA", "CoDNA", "Single", "Co-extraction", "Exosome"] if g in wide.columns]
+    no_key = frame.loc[frame["bio_idx"].isna(), "sample_id"].dropna().tolist()
+    if no_key:
+        raise f4d.InputError(
+            f"[panel B] sample id(s) without a numeric pairing key: {no_key[:10]}"
+        )
+    no_mean = frame.loc[frame["mean_insert_size"].isna(), "sample_id"].dropna().tolist()
+    if no_mean:
+        raise f4d.InputError(
+            f"[panel B] MEAN_INSERT_SIZE missing from the Picard METRICS section "
+            f"for sample(s) {no_mean[:10]} — refusing to pair on partial metrics"
+        )
+    dup_arm = frame.duplicated(subset=["bio_idx", "group"], keep=False)
+    if dup_arm.any():
+        bad = frame.loc[dup_arm, ["sample_id", "bio_idx", "group"]].values.tolist()[:10]
+        raise f4d.InputError(f"[panel B] duplicate samples for the same (pair, arm): {bad}")
+    wide = frame.pivot(index="bio_idx", columns="group", values="mean_insert_size")
+    groups_present = GROUP_ORDER
+    if not set(groups_present).issubset(wide.columns):
+        raise f4d.InputError("Panel B needs both Single and Co-extraction samples")
+    n_before = len(wide)
     wide = wide.dropna(subset=groups_present).sort_index()
+    if n_before > len(wide):
+        print(f"[panel B] mean-insert box: dropped {n_before - len(wide)} incomplete "
+              f"pair(s) (whole-pair removal)", file=sys.stderr)
     if len(wide) < 3:
-        return None
+        raise f4d.InputError(
+            f"Panel B mean-insert box: only {len(wide)} complete pair(s) after "
+            "whole-pair alignment, need >= 3"
+        )
+    return wide, groups_present
+
+
+def plot_task3_mean_insert_box(summary: pd.DataFrame, out_dir: Path, dpi: int = 220):
+    """Plot paired per-sample mean insert sizes across Single/ec/ev."""
+    wide, groups = _prepare_paired_mean_wide(summary)
+    return _draw_mean_box(wide, groups, _paired_test_stats(wide, label="mean insert size"), out_dir, dpi)
+
+
+def _draw_mean_box(wide, groups_present, stats, out_dir, dpi):
+    out_dir.mkdir(parents=True, exist_ok=True)
 
     fig, ax = plt.subplots(figsize=(8, 5.5))
     positions = np.arange(1, len(groups_present) + 1, dtype=float)
@@ -334,10 +378,6 @@ def plot_task3_mean_insert_box(summary: pd.DataFrame, out_dir: Path, dpi: int = 
     ax.set_xticks(positions)
     ax.set_xticklabels([GROUP_DISPLAY.get(g, g) for g in groups_present], fontsize=11, fontweight="bold")
 
-    stats = _paired_test_stats(wide)
-    if np.isfinite(float(stats["friedman_p"])):
-        ax.text(0.5, 0.98, f"Friedman p={float(stats['friedman_p']):.4f}",
-                transform=ax.transAxes, ha="center", va="top", fontsize=10, fontweight="bold")
     values = wide.to_numpy(dtype=float)
     span = max(float(np.nanmax(values) - np.nanmin(values)), 1.0)
     base_y = float(np.nanmax(values)) + span * 0.10
@@ -361,7 +401,10 @@ def plot_task3_mean_insert_box(summary: pd.DataFrame, out_dir: Path, dpi: int = 
     fig.savefig(out_dir / "03_insert_size_paired_box.pdf", bbox_inches="tight")
     pd.DataFrame([stats]).to_csv(out_dir / "task3_insert_size_comparison.tsv", sep="\t", index=False)
     return fig
-LENGTH_BINS = [("100-150", 100, 150), ("160-180", 160, 180), ("250+", 250, None)]
+# Manuscript bins as half-open [lo, hi) integer ranges, i.e. closed intervals
+# 90-150, 151-220, 221-500 bp.  Fraction denominator is the sample's full
+# parsed histogram total (see load_samples).
+LENGTH_BINS = [("90-150", 90, 151), ("151-220", 151, 221), ("221-500", 221, 501)]
 
 
 def build_task3_length_bin_table(samples: list[InsertSizeSample]) -> pd.DataFrame:
@@ -388,33 +431,35 @@ def build_task3_length_bin_table(samples: list[InsertSizeSample]) -> pd.DataFram
     return table
 
 
-def plot_task3_length_bin_box(samples: list[InsertSizeSample], out_dir: Path, dpi: int = 220):
-    """Plot three length bins as clean PON-style paired group comparisons."""
+def _prepare_length_bins(samples):
     table = build_task3_length_bin_table(samples)
     if table.empty:
-        raise ValueError("no length-bin rows were generated")
+        raise f4d.InputError("Panel B: no length-bin rows were generated")
+    keys = table["sample_id"].astype(str).str.extract(r"(\d+)")[0]
+    wide_by_bin = {}
+    stats_by_bin = {}
+    for label, _, _ in LENGTH_BINS:
+        rows = table.assign(bio_idx=keys).loc[table["length_bin"] == label]
+        if rows.duplicated(["bio_idx", "group"]).any():
+            raise f4d.InputError(f"Panel B: duplicate pair arm in length bin {label}")
+        wide = rows.pivot(index="bio_idx", columns="group", values="fraction")
+        wide = wide.reindex(columns=GROUP_ORDER).dropna()
+        wide_by_bin[label] = wide
+        stats_by_bin[label] = _paired_test_stats(wide, label=f"bin {label}")
+    return table, wide_by_bin, stats_by_bin
+
+
+def plot_task3_length_bin_box(samples: list[InsertSizeSample], out_dir: Path, dpi: int = 220):
+    return _draw_length_bins(*_prepare_length_bins(samples), out_dir, dpi)
+
+
+def _draw_length_bins(table, wide_by_bin, stats_by_bin, out_dir, dpi):
     out_dir.mkdir(parents=True, exist_ok=True)
     table.to_csv(out_dir / "task3_insert_size_length_bins.tsv", sep="\t", index=False)
-    table["bio_idx"] = table["sample_id"].astype(str).str.extract(r"(\d+)")[0]
-
-    stats_rows: list[dict[str, object]] = []
-    wide_by_bin: dict[str, pd.DataFrame] = {}
-    for label, _, _ in LENGTH_BINS:
-        wide = table[table["length_bin"] == label].pivot_table(
-            index="bio_idx", columns="group", values="fraction", aggfunc="first"
-        ).reindex(columns=GROUP_ORDER).dropna()
-        wide_by_bin[label] = wide
-        if not wide.empty:
-            stats_rows.append({"length_bin": label, **_paired_test_stats(wide)})
-
-    finite_values = [wide.to_numpy(dtype=float).ravel() for wide in wide_by_bin.values() if not wide.empty]
-    all_values = np.concatenate(finite_values) if finite_values else np.array([0.0])
-    ymin = max(0.0, float(np.nanmin(all_values)) - 0.02)
-    ymax = float(np.nanmax(all_values))
-    finite_values = [wide.to_numpy(dtype=float).ravel() for wide in wide_by_bin.values() if not wide.empty]
-    all_values = np.concatenate(finite_values) if finite_values else np.array([0.0])
-    ymin = max(0.0, float(np.nanmin(all_values)) - 0.02)
-    data_ymax = float(np.nanmax(all_values))
+    stats_rows = [{"length_bin": label, **row} for label, row in stats_by_bin.items()]
+    all_values = np.concatenate([wide.to_numpy(dtype=float).ravel() for wide in wide_by_bin.values()])
+    ymin = max(0.0, float(np.min(all_values)) - 0.02)
+    data_ymax = float(np.max(all_values))
     span = max(data_ymax - ymin, 0.02)
     bracket_top = data_ymax + span * 0.12
     plot_ymax = bracket_top + span * 0.22
@@ -425,7 +470,7 @@ def plot_task3_length_bin_box(samples: list[InsertSizeSample], out_dir: Path, dp
     positions = np.arange(len(GROUP_ORDER), dtype=float)
     for ax, (label, _, _) in zip(axes, LENGTH_BINS, strict=True):
         wide = wide_by_bin[label]
-        stats = _paired_test_stats(wide) if not wide.empty else {}
+        stats = stats_by_bin[label]
         if wide.empty:
             ax.text(0.5, 0.5, "No complete pairs", transform=ax.transAxes,
                     ha="center", va="center", fontsize=10, color="#666666")
@@ -493,32 +538,44 @@ def write_summaries(table: pd.DataFrame, out_dir: Path) -> None:
     )
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Plot Task3 insert-size curves in PON style")
     parser.add_argument("--pb-qc-dir", type=Path, default=DEFAULT_PB_QC_DIR)
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
     parser.add_argument("--max-insert-size", type=int, default=1000)
     parser.add_argument("--min-insert-size", type=int, default=0)
     parser.add_argument("--dpi", type=int, default=220)
-    return parser.parse_args()
+    parser.add_argument("--overwrite", action="store_true",
+                        help="allow writing into a non-empty existing output directory")
+    return parser.parse_args(argv)
 
 
-def main() -> None:
-    args = parse_args()
-    samples = load_samples(args.pb_qc_dir, max_insert_size=args.max_insert_size)
-    table = build_task3_curve_table(samples, args.max_insert_size, args.min_insert_size)
-    if table.empty:
-        raise RuntimeError("No insert-size curve rows were generated")
-    args.out_dir.mkdir(parents=True, exist_ok=True)
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    try:
+        f4d.guard_output_dir(args.out_dir, args.overwrite)
+        samples = load_samples(args.pb_qc_dir, max_insert_size=args.max_insert_size)
+        table = build_task3_curve_table(samples, args.max_insert_size, args.min_insert_size)
+        if table.empty:
+            raise f4d.InputError("no insert-size curve rows were generated")
+        summary = table[["sample", "sample_id", "group", "mean_insert_size"]].drop_duplicates()
+        # Validate pairing BEFORE any output file is written: a failure here
+        # must leave no half-written panel behind.
+        wide, groups = _prepare_paired_mean_wide(summary)
+        stats = _paired_test_stats(wide, label="mean insert size")
+        bins = _prepare_length_bins(samples)
+    except f4d.InputError as exc:
+        print(f"[ERROR] Panel B: {exc}", file=sys.stderr)
+        return 2
     write_summaries(table, args.out_dir)
     plot_task3_overall(table, args.out_dir, args.dpi)
     plot_task3_percentage(table, args.out_dir, args.dpi)
-    summary = table[["sample", "sample_id", "group", "mean_insert_size"]].drop_duplicates()
-    plot_task3_mean_insert_box(summary, args.out_dir, args.dpi)
-    plot_task3_length_bin_box(samples, args.out_dir, args.dpi)
+    _draw_mean_box(wide, groups, stats, args.out_dir, args.dpi)
+    _draw_length_bins(*bins, args.out_dir, args.dpi)
     print(f"Loaded samples: {table['sample'].nunique()}")
     print(f"By group: {table[['sample', 'group']].drop_duplicates()['group'].value_counts().to_dict()}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

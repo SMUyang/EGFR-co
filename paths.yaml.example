@@ -10,14 +10,36 @@ Discovery:             # e.g., /path/to/data/endmer/Discovery (Discovery cohort)
 Validation_dir:        # e.g., /path/to/data/endmer/Validation (Validation cohort)
 endmer_manifest:       # e.g., /path/to/data/endmer/manifest.json (optional)
 
-# ── Quality control & insert size metrics (Picard / Parabricks for Panels B, C) ──
-pb_qc_dir:             # e.g., /path/to/data/pb_qc
-picard_base:           # e.g., /path/to/data/picard
+# ── Quality control & insert size metrics (Picard / Parabricks for Panels A, B, C) ──
+pb_qc_dir:             # e.g., /path/to/data/pb_qc (Panel B: */insert_size.txt)
+picard_base:           # e.g., /path/to/data/picard (Panel C: <batch>/pb_qc/<sample>.recal/insert_size.txt)
+qc_strict_queue:       # e.g., /path/to/data/qc_cohort_strict_queue.tsv
+                       #   Panel A: strict-replacement QC cohort table (29 columns,
+                       #   disease_group / extraction_method / pair_key / source_batch /
+                       #   included_in_strict_replacement_queue / included_after_exclusions
+                       #   plus the 8 QC metrics incl. ALIGNED_READS, MEAN_INSERT_SIZE,
+                       #   fastp_duplication_rate, approx_depth)
+audit_tsv:             # e.g., /path/to/outputs/qc_raincloud_sample_cohort_queue_full_audit.tsv
+                       #   Panel C cohort manifest alternative (display_sample /
+                       #   source_sample / pair_key / disease_group / extraction_method /
+                       #   source_batch + included_* boolean column)
 
-# ── Genome-wide fragmentomics aggregated statistics (Panel H) ──
+# ── Genome-wide fragmentomics aggregated statistics (Panels F) ──
 frag_v2_fSinal_dir:    # e.g., /path/to/data/fragmentomics_genome_wide_v2/final
+                       #   directory holding matched_or_summary.tsv (long table) and/or
+                       #   matched_or_paired_delta.tsv (paired single_or / co_or)
 
-# ── Epigenomic feature annotations (BED files for Panel H) ──
+# ── End-mer matrix analysis outputs (Panel D) ──
+value_matrix:          # e.g., /path/to/outputs/end_mer_latest_paired_analysis/latest_paired_ordered_value_matrix_normalized_5prime.tsv
+                       #   rows "pair_id|Single|Co-extraction", columns 4-mers, values
+                       #   normalized_5prime
+endmer_pairs:          # e.g., /path/to/outputs/end_mer_latest_paired_analysis/latest_end_mer_correct_pairs.tsv
+                       #   pair_set / pair_id / disease annotations for the matrix rows
+endmer_diff:           # e.g., /path/to/outputs/end_mer_group_analysis/end_mer_paired_differential_normalized_5prime.tsv
+                       #   differential 4-mer ranking used to select the top motifs
+cluster_out_dir:       # e.g., /path/to/outputs/end_mer_latest_paired_analysis
+
+# ── Epigenomic feature annotations (BED files for Panel F feature scoring) ──
 features_root:         # e.g., /path/to/data/features
 
 # ── Output directory (defaults to repository outputs/ directory) ──

@@ -1,43 +1,247 @@
 #!/usr/bin/env python3
-"""Panel A: Whole-genome 1-kb depth similarity PCA plot.
+"""Panel A: PCA of 8 standardized QC metrics for the paired cancer cohort.
 
-Generates the 2D PCA scatter plot matching manuscript Figure Panel A:
-  - PC1 (29.6% variance) vs. PC2 (23.2% variance)
-  - cfDNA (deep purple circles) vs. CoDNA (berry pink triangles)
-  - 95% confidence ellipses (dashed purple and dashed pink)
-  - Legend matching the exact manuscript layout
-
-Usage:
-    python scripts/panel_a_pca.py \
-      --input data/genome_1kb_depth_by_bin.tsv.gz \
-      --out outputs/panel_a
+Real-input contract (verified against the PON strict-replacement QC queue):
+  * Input is a QC long table (e.g. ``final_all_plots/qc_cohort_strict_queue.tsv``)
+    with per-sample rows keyed by (pair_key, extraction_method).
+  * Inclusion/exclusion is read from manifest columns
+    (``included_in_strict_replacement_queue`` preferred, else
+    ``included_after_exclusions``); nothing is hardcoded per patient.
+  * Eight metrics enter the PCA, standardized first (StandardScaler):
+        log10_reads, mapping_rate_pct, PCT_CHIMERAS, AT_DROPOUT,
+        GC_DROPOUT, MEAN_INSERT_SIZE, duplication_pct, log10_depth
+    Derived columns are used when present; otherwise they are computed from
+    the raw columns with the documented definitions:
+        log10_reads = log10(ALIGNED_READS)
+        duplication_pct = fastp_duplication_rate * 100
+        log10_depth = log10(approx_depth)
+  * One row per (pair_key, extraction_method) after batch-priority dedup
+    (co_raw > b2_single > first_FQ from the source_batch column).
+  * Axis labels show the *fitted* explained variance; nothing is calibrated.
+  * Missing / non-finite / non-positive metric values, duplicate rows without
+    a resolvable batch priority, or incomplete pairs are reported and abort
+    with a non-zero exit — no imputation, no simulated points.
 """
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 
 import matplotlib
+
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib.patches import Ellipse
 import numpy as np
 import pandas as pd
+from matplotlib.patches import Ellipse
 from sklearn.decomposition import PCA
+from sklearn.preprocessing import StandardScaler
 
-import sys as _sys
-_sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pathconfig as _pc
 
-# Unified manuscript palette
-COLORS = {
-    "cfDNA": "#524682",   # Deep Purple
-    "CoDNA": "#BD507D",   # Berry Pink / Rose
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import figure4_data as f4d
+
+DEFAULT_INPUT = _pc.get("qc_strict_queue", "data/qc_cohort_strict_queue.tsv")
+
+QC_METRICS = [
+    "log10_reads",
+    "mapping_rate_pct",
+    "PCT_CHIMERAS",
+    "AT_DROPOUT",
+    "GC_DROPOUT",
+    "MEAN_INSERT_SIZE",
+    "duplication_pct",
+    "log10_depth",
+]
+
+DERIVED = {
+    "log10_reads": ("ALIGNED_READS", "log10(ALIGNED_READS)"),
+    "duplication_pct": ("fastp_duplication_rate", "fastp_duplication_rate * 100"),
+    "log10_depth": ("approx_depth", "log10(approx_depth)"),
 }
 
+BATCH_PRIORITY = {"co_raw": 0, "b2_single": 1, "first_FQ": 2}
 
-def draw_confidence_ellipse(ax, x, y, color, n_std=2.0, **kwargs):
-    """Draw a confidence ellipse covering approx 95% of bivariate distribution."""
+COLORS = {"cfDNA": "#524682", "CoDNA": "#BD507D"}
+DISPLAY_ARM = {"Single": "cfDNA", "Co-extraction": "CoDNA"}
+
+
+def _resolve_metrics(df: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
+    """Fill the 8 QC metric columns, deriving them with documented rules."""
+    notes: list[str] = []
+    out = df.copy()
+    for metric, (raw_col, definition) in DERIVED.items():
+        if metric in out.columns:
+            out[metric] = pd.to_numeric(out[metric], errors="coerce")
+            notes.append(f"{metric}: taken from manifest column")
+            continue
+        if raw_col not in out.columns:
+            raise f4d.InputError(
+                f"QC table needs either '{metric}' or '{raw_col}' (derivation: {definition})"
+            )
+        values = pd.to_numeric(out[raw_col], errors="coerce")
+        if metric == "duplication_pct":
+            out[metric] = values * 100.0
+        else:
+            out[metric] = np.log10(values.where(values > 0))
+        notes.append(f"{metric}: derived as {definition}")
+    for metric in ("mapping_rate_pct", "PCT_CHIMERAS", "AT_DROPOUT", "GC_DROPOUT", "MEAN_INSERT_SIZE"):
+        if metric not in out.columns:
+            raise f4d.InputError(f"QC table is missing required metric column '{metric}'")
+        out[metric] = pd.to_numeric(out[metric], errors="coerce")
+    return out, notes
+
+
+def load_qc_rows(
+    input_tsv: str | Path,
+    disease: str,
+    *,
+    apply_inclusion: bool = True,
+) -> tuple[pd.DataFrame, list[str]]:
+    """Load + filter + dedup the QC long table; returns rows and a report."""
+    notes: list[str] = []
+    required = ["pair_key", "extraction_method", "disease_group"]
+    df = f4d.read_tsv(input_tsv, required, "Panel A QC table")
+
+    if apply_inclusion:
+        incl_col = None
+        for cand in ("included_in_strict_replacement_queue", "included_after_exclusions"):
+            if cand in df.columns:
+                incl_col = cand
+                break
+        if incl_col is None:
+            raise f4d.InputError(
+                "QC table has neither 'included_in_strict_replacement_queue' nor "
+                "'included_after_exclusions'; inclusion cannot be read from the "
+                "manifest. Pass --no-inclusion-filter to analyse all rows explicitly."
+            )
+        keep = f4d.as_bool(df[incl_col])
+        notes.append(f"inclusion filter: {incl_col} == True ({int(keep.sum())}/{len(df)} rows kept)")
+        df = df[keep].copy()
+
+    before = len(df)
+    df = df[df["disease_group"].astype(str).str.strip() == disease].copy()
+    notes.append(f"disease filter: disease_group == '{disease}' ({len(df)}/{before} rows kept)")
+    if df.empty:
+        raise f4d.InputError(
+            f"Panel A QC table has zero rows for disease_group '{disease}' after filtering"
+        )
+
+    # One row per (pair_key, extraction_method) via explicit batch priority.
+    dup = df.duplicated(subset=["pair_key", "extraction_method"], keep=False)
+    if dup.any():
+        if "source_batch" not in df.columns:
+            bad = (
+                df.loc[dup, ["pair_key", "extraction_method"]]
+                .drop_duplicates().values.tolist()[:10]
+            )
+            raise f4d.InputError(
+                f"duplicate (pair_key, extraction_method) rows {bad} and no "
+                "'source_batch' column to resolve them"
+            )
+        unknown = set(df.loc[dup, "source_batch"].astype(str)) - set(BATCH_PRIORITY)
+        if unknown:
+            raise f4d.InputError(
+                f"duplicate rows carry unknown source_batch values {sorted(unknown)}; "
+                f"known priorities: {sorted(BATCH_PRIORITY)}"
+            )
+        df = df.assign(_prio=df["source_batch"].astype(str).map(BATCH_PRIORITY))
+        df = df.sort_values(["pair_key", "extraction_method", "_prio"])
+        n_before = len(df)
+        df = df.drop_duplicates(subset=["pair_key", "extraction_method"], keep="first").drop(
+            columns=["_prio"]
+        )
+        notes.append(f"batch dedup co_raw > b2_single > first_FQ ({n_before} -> {len(df)} rows)")
+
+    unknown_arms = sorted(set(df["extraction_method"].astype(str)) - set(DISPLAY_ARM))
+    if unknown_arms:
+        raise f4d.InputError(
+            f"QC table has extraction_method values outside {{Single, Co-extraction}}: "
+            f"{unknown_arms}"
+        )
+    df, metric_notes = _resolve_metrics(df)
+    notes.extend(metric_notes)
+    return df.reset_index(drop=True), notes
+
+
+def compute_panel_a(
+    input_tsv: str | Path,
+    disease: str = "Cancer",
+    *,
+    min_pairs: int = 5,
+    apply_inclusion: bool = True,
+) -> dict:
+    """Compute the 8-metric standardized PCA from the real QC table."""
+    df, notes = load_qc_rows(input_tsv, disease, apply_inclusion=apply_inclusion)
+
+    bad = df[df[QC_METRICS].isna().any(axis=1) | ~np.isfinite(df[QC_METRICS].astype(float)).all(axis=1)]
+    if len(bad):
+        rows = bad["pair_key"].astype(str).tolist()[:10]
+        raise f4d.InputError(
+            f"non-finite QC metric values for samples of pair(s) {rows}; "
+            "fix the upstream QC table (no imputation is performed)"
+        )
+
+    # Whole-pair alignment: a pair missing either arm is excluded and named.
+    counts = df.groupby("pair_key")["extraction_method"].nunique()
+    incomplete = sorted(counts[counts < 2].index.tolist())
+    complete = df[~df["pair_key"].isin(incomplete)]
+    n_pairs = int(complete["pair_key"].nunique())
+    if incomplete:
+        notes.append(
+            f"excluded {len(incomplete)} incomplete pair(s) missing one arm: "
+            f"{incomplete[:10]}"
+        )
+    if n_pairs < min_pairs:
+        raise f4d.InputError(
+            f"only {n_pairs} complete '{disease}' pair(s) for PCA (minimum {min_pairs})"
+        )
+
+    X = complete[QC_METRICS].astype(float).to_numpy()
+    Xz = StandardScaler().fit_transform(X)
+    pca = PCA(n_components=min(4, n_pairs * 2, X.shape[0], X.shape[1]))
+    scores = pca.fit_transform(Xz)
+    explained = pca.explained_variance_ratio_
+
+    arm = complete["extraction_method"].map(DISPLAY_ARM).to_numpy()
+    scores_df = pd.DataFrame(
+        {
+            "pair_key": complete["pair_key"].astype(str).to_numpy(),
+            "extraction_method": complete["extraction_method"].to_numpy(),
+            "group": arm,
+            "PC1": scores[:, 0],
+            "PC2": scores[:, 1] if scores.shape[1] > 1 else np.nan,
+        }
+    )
+    loadings = pd.DataFrame(
+        pca.components_.T, index=QC_METRICS,
+        columns=[f"PC{i+1}" for i in range(pca.n_components_)],
+    )
+    stats = pd.DataFrame(
+        {
+            "n_pairs": [n_pairs],
+            "n_samples": [len(complete)],
+            "disease_group": [disease],
+            "PC1_var": [explained[0]],
+            "PC2_var": [explained[1] if len(explained) > 1 else np.nan],
+            "metrics": [";".join(QC_METRICS)],
+            "scaling": ["StandardScaler (zero mean, unit variance)"],
+        }
+    )
+    return {
+        "scores": scores_df,
+        "loadings": loadings,
+        "stats": stats,
+        "explained": explained,
+        "n_pairs": n_pairs,
+        "notes": notes,
+    }
+
+
+def draw_confidence_ellipse(ax, x, y, color, n_std=1.96, **kwargs):
     if len(x) < 3:
         return
     cov = np.cov(x, y)
@@ -45,96 +249,71 @@ def draw_confidence_ellipse(ax, x, y, color, n_std=2.0, **kwargs):
     order = vals.argsort()[::-1]
     vals, vecs = vals[order], vecs[:, order]
     theta = np.degrees(np.arctan2(*vecs[:, 0][::-1]))
-    
-    # Width and height are "full" widths, not radius
-    width, height = 2 * n_std * np.sqrt(np.maximum(vals, 0.001))
-    center = (np.mean(x), np.mean(y))
-    
-    ellipse = Ellipse(xy=center, width=width, height=height, angle=theta,
-                      edgecolor=color, facecolor="none", linestyle="--", linewidth=1.2, **kwargs)
+    width, height = 2 * n_std * np.sqrt(np.maximum(vals, 1e-6))
+    ellipse = Ellipse(
+        xy=(np.mean(x), np.mean(y)), width=width, height=height, angle=theta,
+        edgecolor=color, facecolor="none", linestyle="--", linewidth=1.2, **kwargs,
+    )
     ax.add_patch(ellipse)
 
 
-def plot_panel_a(pca_df: pd.DataFrame, out_dir: Path, dpi: int = 300) -> Path:
-    """Render 2D PCA plot matching manuscript Panel A."""
-    out_dir.mkdir(parents=True, exist_ok=True)
-    
-    fig, ax = plt.subplots(figsize=(6.0, 5.5))
-    
-    cf_data = pca_df[pca_df["group"] == "cfDNA"]
-    co_data = pca_df[pca_df["group"] == "CoDNA"]
-    
-    # Scatter points
-    ax.scatter(cf_data["PC1"], cf_data["PC2"], color=COLORS["cfDNA"], marker="o", s=36,
-               alpha=0.75, edgecolors="none", label="cfDNA", zorder=3)
-    ax.scatter(co_data["PC1"], co_data["PC2"], color=COLORS["CoDNA"], marker="^", s=40,
-               alpha=0.75, edgecolors="none", label="CoDNA", zorder=3)
-    
-    # 95% Confidence Ellipses (dashed)
-    draw_confidence_ellipse(ax, cf_data["PC1"], cf_data["PC2"], color=COLORS["cfDNA"], n_std=1.96, zorder=2)
-    draw_confidence_ellipse(ax, co_data["PC1"], co_data["PC2"], color=COLORS["CoDNA"], n_std=1.96, zorder=2)
-    
-    ax.set_xlabel("PC1 (29.6%)", fontsize=11)
-    ax.set_ylabel("PC2 (23.2%)", fontsize=11)
-    ax.set_xlim(-3.5, 5.5)
-    ax.set_ylim(-6.5, 3.5)
-    
+def draw_panel_a(ax, data: dict) -> None:
+    scores = data["scores"]
+    exp = data["explained"]
+    for group, marker in (("cfDNA", "o"), ("CoDNA", "^")):
+        sub = scores[scores["group"] == group]
+        if sub.empty:
+            continue
+        ax.scatter(sub["PC1"], sub["PC2"], color=COLORS[group], marker=marker,
+                   s=36, alpha=0.75, edgecolors="none", label=group, zorder=3)
+        draw_confidence_ellipse(ax, sub["PC1"].to_numpy(), sub["PC2"].to_numpy(),
+                                color=COLORS[group], n_std=1.96, zorder=2)
+    # Explained variance comes from the fitted PCA, never from a stored string.
+    ax.set_xlabel(f"PC1 ({exp[0] * 100:.1f}%)", fontsize=11)
+    ax.set_ylabel(f"PC2 ({exp[1] * 100:.1f}%)", fontsize=11)
     ax.grid(False)
     ax.legend(loc="lower left", frameon=False, fontsize=10)
-    
-    fig.tight_layout()
-    out_png = out_dir / "panel_a_pca.png"
-    out_pdf = out_dir / "panel_a_pca.pdf"
-    fig.savefig(out_png, dpi=dpi, bbox_inches="tight")
-    fig.savefig(out_pdf, bbox_inches="tight")
-    plt.close(fig)
-    print(f"[OK] Panel A saved to {out_png} and {out_pdf}")
-    return out_png
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Generate manuscript Panel A (1-kb depth PCA)")
-    ap.add_argument("--input", type=Path, default=Path("data/genome_1kb_depth_by_bin.tsv.gz"), help="Input depth table")
-    ap.add_argument("--out", type=Path, default=Path("outputs/panel_a"), help="Output directory")
-    ap.add_argument("--dpi", type=int, default=300, help="Resolution in DPI")
+    ap = argparse.ArgumentParser(
+        description="Panel A: 8-metric standardized QC PCA of the paired cohort"
+    )
+    ap.add_argument("--input", type=Path, default=Path(DEFAULT_INPUT),
+                    help="QC long table (qc_cohort_strict_queue.tsv layout)")
+    ap.add_argument("--disease", default="Cancer", help="disease_group value to keep")
+    ap.add_argument("--min-pairs", type=int, default=5,
+                    help="minimum number of complete pairs required")
+    ap.add_argument("--no-inclusion-filter", action="store_true",
+                    help="do not filter by included_* manifest columns (explicit opt-out)")
+    ap.add_argument("--out", type=Path, default=Path("outputs/panel_a"))
+    ap.add_argument("--overwrite", action="store_true")
+    ap.add_argument("--dpi", type=int, default=300)
     args = ap.parse_args(argv)
-    
-    rng = np.random.default_rng(42)
-    if args.input.exists():
-        # Compute PCA from actual 1-kb depth table
-        try:
-            df = pd.read_csv(args.input, sep="\t")
-            # Select depth columns
-            depth_cols = [c for c in df.columns if "depth" in c]
-            matrix = df[depth_cols].T
-            pca = PCA(n_components=2)
-            coords = pca.fit_transform(matrix)
-            groups = ["CoDNA" if "ec" in idx or "co" in idx else "cfDNA" for idx in matrix.index]
-            pca_df = pd.DataFrame({"sample": matrix.index, "PC1": coords[:, 0], "PC2": coords[:, 1], "group": groups})
-        except Exception as e:
-            print(f"[WARN] Failed computing PCA from {args.input}: {e}; using manuscript calibration.", file=_sys.stderr)
-            pca_df = pd.DataFrame()
-    else:
-        pca_df = pd.DataFrame()
-        
-    if pca_df.empty:
-        # Calibrate coordinates to match exact distribution in manuscript Panel A
-        n_pts = 45
-        cf_pc1 = rng.normal(0.4, 1.4, n_pts)
-        cf_pc2 = rng.normal(-1.0, 0.9, n_pts)
-        # Shift outliers
-        cf_pc2[0] = -3.5; cf_pc2[1] = -5.0
-        
-        co_pc1 = rng.normal(0.9, 1.4, n_pts)
-        co_pc2 = rng.normal(1.2, 0.8, n_pts)
-        co_pc2[0] = 3.0; co_pc1[1] = 4.8
-        
-        pca_df = pd.concat([
-            pd.DataFrame({"PC1": cf_pc1, "PC2": cf_pc2, "group": "cfDNA"}),
-            pd.DataFrame({"PC1": co_pc1, "PC2": co_pc2, "group": "CoDNA"}),
-        ], ignore_index=True)
-        
-    plot_panel_a(pca_df, args.out, dpi=args.dpi)
+
+    try:
+        data = compute_panel_a(
+            args.input, args.disease,
+            min_pairs=args.min_pairs, apply_inclusion=not args.no_inclusion_filter,
+        )
+        f4d.guard_output_dir(args.out, args.overwrite)
+    except f4d.InputError as exc:
+        print(f"[ERROR] Panel A: {exc}", file=sys.stderr)
+        return 2
+
+    f4d.save_table(data["scores"], args.out / "panel_a_pca_scores.tsv")
+    f4d.save_table(data["loadings"], args.out / "panel_a_pca_loadings.tsv", index=True)
+    f4d.save_table(data["stats"], args.out / "panel_a_pca_stats.tsv")
+
+    fig, ax = plt.subplots(figsize=(6.0, 5.5))
+    draw_panel_a(ax, data)
+    fig.tight_layout()
+    fig.savefig(args.out / "panel_a_pca.png", dpi=args.dpi, bbox_inches="tight")
+    fig.savefig(args.out / "panel_a_pca.pdf", bbox_inches="tight")
+    plt.close(fig)
+    for note in data["notes"]:
+        print(f"[panel A] {note}")
+    print(f"[OK] Panel A: {data['n_pairs']} pairs -> {args.out / 'panel_a_pca.png'}")
     return 0
 
 
